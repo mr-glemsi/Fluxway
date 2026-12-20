@@ -1,0 +1,334 @@
+import { Theme } from "theme.slint";
+
+export component MiniPopup inherits Window {
+    title: "FluxwayMiniPopup";
+    icon: @image-url("../assets/fluxway.png");
+    no-frame: true;
+    always-on-top: true;
+    width: 290px;
+    height: 210px;
+    background: Theme.bg-base;
+    default-font-family: "Segoe UI Variable";
+    default-font-size: 13px;
+
+    in property <int> status-kind: 0; // 0=gray, 1=green, 2=amber, 3=red
+    in property <bool> is-connected: false;
+    in property <bool> is-paused: false;
+    in property <string> status-title: "Kapalı";
+    in property <string> proto-pill-text: "--";
+    in property <int> proto-pill-kind: 0; // 0=gray, 1=green, 2=amber
+    in property <string> down-text: "↓ 0 KB/s";
+    in property <string> up-text: "↑ 0 KB/s";
+    in property <string> connect-btn-label: "Bağlan";
+    in property <string> pause-btn-label: "15 dk Duraklat";
+    in property <string> open-main-label: "Ana Pencere";
+
+    callback toggle-connect();
+    callback toggle-pause();
+    callback open-main-window();
+    callback request-close();
+
+    forward-focus: root-fs;
+
+    root-fs := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.request-close();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        background: Theme.bg-base;
+
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            alignment: space-between;
+
+            // 1. Top Status Row
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 10px;
+                        background: root.status-kind == 1 ? Theme.green-soft
+                            : (root.status-kind == 2 ? Theme.amber-soft
+                            : (root.status-kind == 3 ? Theme.red-soft : Theme.gray-soft));
+
+                        Rectangle {
+                            x: 5px;
+                            y: 5px;
+                            width: 10px;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: root.status-kind == 1 ? Theme.green
+                                : (root.status-kind == 2 ? Theme.amber
+                                : (root.status-kind == 3 ? Theme.red : Theme.gray));
+                        }
+                    }
+
+                    Text {
+                        text: root.status-title;
+                        color: Theme.text-primary;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                Rectangle {
+                    height: 22px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 11px;
+                    border-width: 1px;
+                    background: root.proto-pill-kind == 1 ? Theme.green-soft
+                        : (root.proto-pill-kind == 2 ? Theme.amber-soft : Theme.bg-control);
+                    border-color: root.proto-pill-kind == 1 ? Theme.green-border
+                        : (root.proto-pill-kind == 2 ? Theme.amber-border : Theme.border-hairline);
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: root.proto-pill-text;
+                            color: root.proto-pill-kind == 1 ? Theme.green-text
+                                : (root.proto-pill-kind == 2 ? Theme.amber-text : Theme.text-secondary);
+                            font-size: 11px;
+                            font-weight: 600;
+                            font-family: "Cascadia Mono";
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // 2. Live Speed Strip
+            Rectangle {
+                height: 36px;
+                border-radius: 6px;
+                background: Theme.bg-surface;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    alignment: center;
+                    spacing: 14px;
+                    Text {
+                        text: root.down-text;
+                        color: Theme.accent-text;
+                        font-size: 12px;
+                        font-family: "Cascadia Mono";
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.up-text;
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        font-family: "Cascadia Mono";
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // 3. Primary Full-Width Connect / Disconnect Button
+            Rectangle {
+                height: 40px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: main-fs.has-focus ? Theme.accent
+                    : ((root.is-connected || root.status-kind == 2)
+                        ? (main-ta.has-hover ? Theme.red-border : Theme.border-strong)
+                        : Theme.btn-primary-border);
+                background: (root.is-connected || root.status-kind == 2)
+                    ? (main-ta.pressed ? Theme.red-pressed : (main-ta.has-hover ? Theme.red-soft : Theme.bg-control))
+                    : (main-ta.pressed ? Theme.accent-btn-pressed : (main-ta.has-hover ? Theme.accent-btn-hover : Theme.accent-btn));
+
+                main-fs := FocusScope {
+                    key-pressed(event) => {
+                        if (event.text == " " || event.text == "\n") {
+                            root.toggle-connect();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+                main-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-connect(); }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 14px;
+                        height: 14px;
+                        y: (parent.height - self.height) / 2;
+                        Path {
+                            width: 14px;
+                            height: 14px;
+                            commands: "M18.36 6.64a9 9 0 1 1-12.73 0 M12 2v10";
+                            stroke: (root.is-connected || root.status-kind == 2) && main-ta.has-hover
+                                ? Theme.red-text : ((root.is-connected || root.status-kind == 2) ? Theme.text-primary : #FFFFFF);
+                            stroke-width: 2px;
+                            fill: transparent;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                        }
+                    }
+                    Text {
+                        text: root.connect-btn-label;
+                        color: (root.is-connected || root.status-kind == 2) && main-ta.has-hover
+                            ? Theme.red-text : ((root.is-connected || root.status-kind == 2) ? Theme.text-primary : #FFFFFF);
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // 4. Bottom Dual Action Row
+            HorizontalLayout {
+                spacing: 8px;
+
+                // Left: 15 min Pause / Resume
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 32px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: pause-fs.has-focus ? Theme.accent
+                        : (root.is-paused ? Theme.amber-border : Theme.border-strong);
+                    background: root.is-paused
+                        ? (pause-ta.pressed ? Theme.amber-border : (pause-ta.has-hover ? Theme.amber-hover : Theme.amber-soft))
+                        : (pause-ta.pressed ? Theme.bg-control-active : (pause-ta.has-hover ? Theme.bg-control-hover : Theme.bg-surface));
+
+                    pause-fs := FocusScope {
+                        key-pressed(event) => {
+                            if (event.text == " " || event.text == "\n") {
+                                root.toggle-pause();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    pause-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-pause(); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        alignment: center;
+                        spacing: 6px;
+                        Rectangle {
+                            width: 12px;
+                            height: 12px;
+                            y: (parent.height - self.height) / 2;
+                            Path {
+                                width: 12px;
+                                height: 12px;
+                                commands: root.is-paused
+                                    ? "M6 4l14 8-14 8z"
+                                    : "M6 4h4v16H6z M14 4h4v16h-4z";
+                                stroke: root.is-paused ? Theme.amber-text : Theme.text-primary;
+                                stroke-width: 2px;
+                                fill: transparent;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                            }
+                        }
+                        Text {
+                            text: root.pause-btn-label;
+                            color: root.is-paused ? Theme.amber-text : Theme.text-primary;
+                            font-size: 11px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Right: Main Window
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 32px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: open-fs.has-focus ? Theme.accent : Theme.border-strong;
+                    background: open-ta.pressed ? Theme.bg-control-active : (open-ta.has-hover ? Theme.bg-control-hover : Theme.bg-surface);
+
+                    open-fs := FocusScope {
+                        key-pressed(event) => {
+                            if (event.text == " " || event.text == "\n") {
+                                root.open-main-window();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    open-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-main-window(); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        alignment: center;
+                        spacing: 6px;
+                        Rectangle {
+                            width: 12px;
+                            height: 12px;
+                            y: (parent.height - self.height) / 2;
+                            Path {
+                                width: 12px;
+                                height: 12px;
+                                commands: "M3 3h18v18H3z M3 9h18";
+                                stroke: Theme.text-primary;
+                                stroke-width: 2px;
+                                fill: transparent;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                            }
+                        }
+                        Text {
+                            text: root.open-main-label;
+                            color: Theme.text-primary;
+                            font-size: 11px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

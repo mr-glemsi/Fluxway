@@ -1,0 +1,1804 @@
+import { Theme } from "theme.slint";
+export { MiniPopup } from "mini_popup.slint";
+
+export struct TrafficRow {
+    timestamp: string,
+    target: string,
+    is-error: bool,
+    is-video: bool,
+}
+
+component CompactSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    callback toggled();
+
+    width: 34px;
+    height: 18px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: fs.has-focus ? Theme.accent
+        : (checked ? Theme.accent : (ta.has-hover ? Theme.text-secondary : Theme.border-strong));
+    background: checked ? Theme.accent-btn : Theme.bg-base;
+    animate background { duration: 120ms; }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == "\n") {
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+
+    Rectangle {
+        x: checked ? 18px : 3px;
+        y: 3px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: checked ? #FFFFFF : Theme.text-secondary;
+        animate x { duration: 120ms; }
+    }
+}
+
+component SegmentBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <length> font-px: 12px;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    height: 28px;
+    border-radius: 5px;
+    background: ta.pressed
+        ? (active ? Theme.bg-control-active : Theme.hover-subtle)
+        : (active ? Theme.bg-control-hover : (ta.has-hover ? Theme.hover-subtle : transparent));
+    border-width: active ? 1px : (fs.has-focus ? 1px : 0px);
+    border-color: fs.has-focus ? Theme.accent : Theme.border-hairline;
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.label;
+        color: root.active ? Theme.text-primary : Theme.text-secondary;
+        font-size: root.font-px;
+        font-weight: root.active ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        width: parent.width - 8px;
+        x: 4px;
+    }
+}
+
+component SmallBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> accent: false;
+    in property <bool> ghost: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 28px;
+    min-width: 56px;
+    border-radius: 6px;
+    border-width: root.ghost ? 0px : 1px;
+    border-color: fs.has-focus ? Theme.accent : (root.accent ? Theme.accent-border : Theme.border-strong);
+    background: !root.enabled ? Theme.bg-control-active
+        : (root.accent
+            ? (ta.pressed ? Theme.accent-btn-pressed : (ta.has-hover ? Theme.accent-btn-hover : Theme.accent-btn))
+            : (root.ghost
+                ? (ta.pressed ? Theme.hover-subtle : (ta.has-hover ? Theme.hover-ghost : transparent))
+                : (ta.pressed ? Theme.bg-control-active : (ta.has-hover ? Theme.bg-control-hover : Theme.bg-control))));
+    opacity: root.enabled ? 1.0 : 0.6;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            color: root.accent ? #FFFFFF : (root.ghost ? Theme.text-secondary : Theme.text-primary);
+            font-size: 12px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Fluxway";
+    icon: @image-url("../assets/fluxway.png");
+    preferred-width: 400px;
+    preferred-height: 540px;
+    min-width: 380px;
+    min-height: 500px;
+    background: Theme.bg-base;
+    default-font-family: "Segoe UI Variable";
+    default-font-size: 13px;
+
+    // Navigation & UI state
+    in-out property <int> active-tab: 0; // 0=main, 1=settings, 2=advanced
+    in-out property <bool> advanced-unlocked: false;
+    in-out property <bool> log-expanded: true;
+    in-out property <string> toast-text: "";
+
+    // Version & Update Banner (0=hidden, 1=prompt, 2=downloading, 3=ready)
+    in property <string> app-version: "v0.1.0";
+    in property <string> usque-version: "missing";
+    in property <int> update-stage: 0;
+    in property <string> update-message: "";
+    in property <float> update-progress: 0.0;
+    in property <bool> update-checking: false;
+    in property <bool> usque-update-available: false;
+    in property <bool> usque-updating: false;
+    in property <string> usque-latest-label: "";
+    in property <string> update-status-note: "";
+
+    // Tunnel status (0=disconnected, 1=connected H3/normal, 2=amber connecting/fallback, 3=error)
+    in property <int> status-kind: 0;
+    in property <bool> is-connected: false;
+    in property <bool> is-paused: false;
+    in property <string> status-title: "Kapalı";
+    in property <string> status-subtitle: "";
+    in property <string> connect-btn-label: "Bağlan";
+    in property <string> routing-badge: "Sistem PAC";
+    in property <bool> manual-proxy-conflict: false;
+
+    // Telemetry
+    in property <string> proto-label: "--";
+    in property <int> proto-kind: 0; // 0=neutral, 1=h3, 2=h2
+    in property <string> latency-text: "-- ms";
+    in property <string> speed-text: "↓ 0 KB/s  ↑ 0 KB/s";
+
+    // Manual / FoxyProxy
+    in property <bool> is-manual-routing: false;
+    in property <string> pac-url: "http://127.0.0.1:40001/proxy.pac";
+    in property <string> socks-addr: "127.0.0.1:40000";
+
+    // YouTube Benchmark
+    in property <bool> bench-running: false;
+    in property <string> bench-direct-speed: "-- Mbps";
+    in property <string> bench-direct-lat: "-- ms";
+    in property <string> bench-tunnel-speed: "-- Mbps";
+    in property <string> bench-tunnel-lat: "-- ms";
+    in property <string> bench-verdict: "";
+    in property <int> bench-verdict-kind: 0; // 0=neutral, 1=green
+
+    // Settings
+    in property <int> routing-mode: 0; // 0=Auto PAC, 1=Manual
+    in property <int> protocol-mode: 0; // 0=Auto, 1=H3, 2=H2
+    in property <int> multiplex: 1; // 1..4
+    in property <bool> start-with-windows: false;
+    in property <bool> auto-connect: false;
+    in property <bool> start-minimized: false;
+    in property <string> active-lang: "tr";
+
+    // Traffic Log
+    in property <[TrafficRow]> traffic-rows: [];
+    in property <string> traffic-count-text: "0 / 100";
+    in-out property <bool> traffic-video-only: false;
+    in property <bool> traffic-logging-enabled: true;
+
+    // Advanced
+    in property <[string]> custom-domains: [];
+    in property <bool> ipv6-enabled: false;
+    in-out property <string> custom-endpoint: "";
+    in property <string> mini-log-text: "";
+
+    // Localized Strings
+    in property <string> t-update-yes: "Evet";
+    in property <string> t-update-later: "Sonra";
+    in property <string> t-update-install: "Kur";
+    in property <string> t-tab-main: "Ana Ekran";
+    in property <string> t-tab-traffic: "Trafik";
+    in property <string> t-tab-settings: "Ayarlar";
+    in property <string> t-tab-advanced: "Gelişmiş";
+    in property <string> t-traffic-video-only: "Sadece Video";
+    in property <string> t-traffic-logging: "Loglama";
+    in property <string> t-traffic-clear: "Temizle";
+    in property <string> t-traffic-paused-hint: "Loglama kapalı — saf yönlendirme aktif";
+    in property <string> t-traffic-list-head: "CANLI SOCKS5 BAĞLANTILARI";
+    in property <string> t-traffic-tunnel: "TÜNEL";
+    in property <string> t-traffic-error: "HATA";
+    in property <string> t-traffic-empty: "Henüz trafik kaydı yok";
+    in property <string> t-traffic-copy-hint: "Kopyalamak için satıra tıkla";
+    in property <string> t-traffic-copy-all: "Tümünü Kopyala";
+    in property <string> t-traffic-export-txt: ".txt Kaydet";
+    in property <string> t-conflict-warning: "Manuel proxy açık olduğu için PAC devreye girmeyebilir";
+    in property <string> t-copy: "Kopyala";
+    in property <string> t-bench-title: "YouTube Tünel Testi";
+    in property <string> t-bench-btn: "Testi Başlat";
+    in property <string> t-bench-direct: "Direkt Hat";
+    in property <string> t-bench-tunnel: "Fluxway Tünel";
+    in property <string> t-routing-mode: "Yönlendirme Modu";
+    in property <string> t-routing-auto: "Otomatik Sistem PAC";
+    in property <string> t-routing-manual: "Manuel / FoxyProxy";
+    in property <string> t-protocol: "Protokol";
+    in property <string> t-multiplex: "Multiplex";
+    in property <string> t-multiplex-hint: "Eşzamanlı usque işçisi";
+    in property <string> t-win-start: "Windows ile başlat";
+    in property <string> t-auto-connect: "Açılışta otomatik bağlan";
+    in property <string> t-start-minimized: "Tepside başlat";
+    in property <string> t-language: "Dil";
+    in property <string> t-check-updates: "Güncellemeleri Kontrol Et";
+    in property <string> t-check-btn: "Kontrol Et";
+    in property <string> t-update-usque: "usque Güncelle";
+    in property <string> t-adv-gate-title: "Gelişmiş Ayarlar";
+    in property <string> t-adv-gate-desc: "";
+    in property <string> t-adv-gate-open: "Anladım, Aç";
+    in property <string> t-custom-domains: "Özel Domain Listesi";
+    in property <string> t-add: "Ekle";
+    in property <string> t-domain-placeholder: "ör. kick.com";
+    in property <string> t-ipv6-hint: "Varsayılan kapalı (IPv4 öncelikli)";
+    in property <string> t-custom-endpoint: "Özel WARP Endpoint (IP:Port)";
+    in property <string> t-endpoint-placeholder: "Otomatik (162.159.198.1:443)";
+    in property <string> t-save: "Kaydet";
+    in property <string> t-warp-identity: "WARP Kimliği";
+    in property <string> t-warp-cooldown: "Otomatik yenileme: 45 dk cooldown";
+    in property <string> t-new-warp-id: "Yeni Kimlik Al";
+    in property <string> t-mini-log: "Mini Log";
+    in property <string> t-copy-diag: "Teşhis Kopyala";
+    in property <string> t-diag-mask: "private_key & token maskelenir";
+
+    // Callbacks
+    callback toggle-connect();
+    callback run-youtube-test();
+    callback copy-text(string);
+    callback set-routing-mode(int);
+    callback set-protocol-mode(int);
+    callback set-multiplex(int);
+    callback set-start-with-windows(bool);
+    callback set-auto-connect(bool);
+    callback set-start-minimized(bool);
+    callback set-language(string);
+    callback check-updates();
+    callback update-usque();
+    callback start-app-update();
+    callback install-app-update();
+    callback dismiss-update();
+    callback add-domain(string);
+    callback remove-domain(int);
+    callback set-ipv6(bool);
+    callback set-custom-endpoint(string);
+    callback regen-warp-identity();
+    callback copy-diagnostics();
+    callback toggle-traffic-video-only(bool);
+    callback toggle-traffic-logging(bool);
+    callback clear-traffic-log();
+    callback copy-traffic-target(string);
+    callback copy-all-traffic();
+    callback export-traffic-txt();
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // 1. Conditional Top Update Banner
+        if root.update-stage > 0 : Rectangle {
+            background: Theme.update-bg;
+            border-width: 1px;
+            border-color: Theme.update-border;
+
+            VerticalLayout {
+                padding: 8px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        horizontal-stretch: 1;
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            Path {
+                                width: 14px;
+                                height: 14px;
+                                commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3";
+                                stroke: Theme.accent;
+                                stroke-width: 2px;
+                                fill: transparent;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                            }
+                        }
+                        Text {
+                            text: root.update-message;
+                            color: Theme.update-text;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+
+                    if root.update-stage == 1 : HorizontalLayout {
+                        spacing: 4px;
+                        SmallBtn {
+                            y: (parent.height - self.height) / 2;
+                            label: root.t-update-later;
+                            ghost: true;
+                            min-width: 44px;
+                            clicked => { root.dismiss-update(); }
+                        }
+                        SmallBtn {
+                            y: (parent.height - self.height) / 2;
+                            label: root.t-update-yes;
+                            accent: true;
+                            min-width: 44px;
+                            clicked => { root.start-app-update(); }
+                        }
+                    }
+
+                    if root.update-stage == 3 : SmallBtn {
+                        y: (parent.height - self.height) / 2;
+                        label: root.t-update-install;
+                        accent: true;
+                        min-width: 48px;
+                        clicked => { root.install-app-update(); }
+                    }
+                }
+
+                if root.update-stage == 2 : Rectangle {
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.btn-primary-border;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        height: 4px;
+                        width: parent.width * Math.clamp(root.update-progress, 0.0, 1.0);
+                        border-radius: 2px;
+                        background: Theme.accent;
+                    }
+                }
+            }
+        }
+
+        // 2. Compact App Header
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 10px;
+            padding-bottom: 8px;
+            spacing: 8px;
+            alignment: start;
+
+            Image {
+                width: 24px;
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+                source: @image-url("../assets/fluxway.png");
+                image-fit: contain;
+            }
+
+            Text {
+                text: "Fluxway";
+                color: Theme.text-primary;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                height: 20px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                background: Theme.bg-control;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    Text {
+                        text: root.app-version;
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // 3. Compact 4-Tab Segmented Navigation
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 8px;
+
+            Rectangle {
+                height: 34px;
+                border-radius: 8px;
+                background: Theme.bg-surface;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+                horizontal-stretch: 1;
+
+                HorizontalLayout {
+                    padding: 3px;
+                    spacing: 3px;
+                    SegmentBtn {
+                        label: root.t-tab-main;
+                        active: root.active-tab == 0;
+                        font-px: 12px;
+                        clicked => { root.active-tab = 0; }
+                    }
+                    SegmentBtn {
+                        label: root.t-tab-traffic;
+                        active: root.active-tab == 1;
+                        font-px: 12px;
+                        clicked => { root.active-tab = 1; }
+                    }
+                    SegmentBtn {
+                        label: root.t-tab-settings;
+                        active: root.active-tab == 2;
+                        font-px: 12px;
+                        clicked => { root.active-tab = 2; }
+                    }
+                    SegmentBtn {
+                        label: root.t-tab-advanced;
+                        active: root.active-tab == 3;
+                        font-px: 12px;
+                        clicked => { root.active-tab = 3; }
+                    }
+                }
+            }
+        }
+
+        // 4. Conditional 1-line Manual Proxy Conflict Warning
+        if root.manual-proxy-conflict && !root.is-manual-routing : HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 8px;
+
+            Rectangle {
+                height: 28px;
+                border-radius: 6px;
+                background: Theme.amber-soft;
+                border-width: 1px;
+                border-color: Theme.amber-border;
+                horizontal-stretch: 1;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 6px;
+                    Rectangle {
+                        width: 13px;
+                        height: 13px;
+                        y: (parent.height - self.height) / 2;
+                        Path {
+                            width: 13px;
+                            height: 13px;
+                            commands: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z M12 9v4 M12 17h.01";
+                            stroke: Theme.amber-text;
+                            stroke-width: 2px;
+                            fill: transparent;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                        }
+                    }
+                    Text {
+                        text: root.t-conflict-warning;
+                        color: Theme.amber-text;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+        }
+
+        // 5. Tab Content Area
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+            // ───── TAB 0: MAIN CONTROL AREA ─────
+            if root.active-tab == 0 : Flickable {
+                content-height: main-col.preferred-height + 12px;
+                main-col := VerticalLayout {
+                    width: parent.width;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-bottom: 12px;
+                    spacing: 10px;
+
+                    // Hero Status Card
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    horizontal-stretch: 1;
+
+                                    Rectangle {
+                                        width: 20px;
+                                        height: 20px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 10px;
+                                        background: root.status-kind == 1 ? Theme.green-soft
+                                            : (root.status-kind == 2 ? Theme.amber-soft
+                                            : (root.status-kind == 3 ? Theme.red-soft : Theme.gray-soft));
+                                        Rectangle {
+                                            x: 4px;
+                                            y: 4px;
+                                            width: 12px;
+                                            height: 12px;
+                                            border-radius: 6px;
+                                            background: root.status-kind == 1 ? Theme.green
+                                                : (root.status-kind == 2 ? Theme.amber
+                                                : (root.status-kind == 3 ? Theme.red : Theme.gray));
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 1px;
+                                        horizontal-stretch: 1;
+                                        Text {
+                                            text: root.status-title;
+                                            color: Theme.text-primary;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: root.status-subtitle;
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 22px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 11px;
+                                    background: Theme.bg-control;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: root.routing-badge;
+                                            color: Theme.text-secondary;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Primary Connect / Disconnect Button
+                            connect-rect := Rectangle {
+                                height: 44px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: connect-fs.has-focus ? Theme.accent
+                                    : ((root.is-connected || root.status-kind == 2)
+                                        ? (connect-ta.has-hover ? Theme.red-border : Theme.border-strong)
+                                        : Theme.btn-primary-border);
+                                background: (root.is-connected || root.status-kind == 2)
+                                    ? (connect-ta.pressed ? Theme.red-pressed : (connect-ta.has-hover ? Theme.red-soft : Theme.bg-control))
+                                    : (connect-ta.pressed ? Theme.accent-btn-pressed : (connect-ta.has-hover ? Theme.accent-btn-hover : Theme.accent-btn));
+
+                                connect-fs := FocusScope {
+                                    key-pressed(event) => {
+                                        if (event.text == " " || event.text == "\n") {
+                                            root.toggle-connect();
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                                connect-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toggle-connect(); }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 16px;
+                                        height: 16px;
+                                        y: (parent.height - self.height) / 2;
+                                        Path {
+                                            width: 16px;
+                                            height: 16px;
+                                            commands: "M18.36 6.64a9 9 0 1 1-12.73 0 M12 2v10";
+                                            stroke: (root.is-connected || root.status-kind == 2) && connect-ta.has-hover ? Theme.red-text : ((root.is-connected || root.status-kind == 2) ? Theme.text-primary : #FFFFFF);
+                                            stroke-width: 2px;
+                                            fill: transparent;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.connect-btn-label;
+                                        color: (root.is-connected || root.status-kind == 2) && connect-ta.has-hover ? Theme.red-text : ((root.is-connected || root.status-kind == 2) ? Theme.text-primary : #FFFFFF);
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            // Zero-Overhead Live Telemetry Strip
+                            Rectangle {
+                                height: 36px;
+                                border-radius: 6px;
+                                background: Theme.bg-base;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
+                                    alignment: space-between;
+
+                                    Rectangle {
+                                        height: 22px;
+                                        min-width: 34px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 5px;
+                                        border-width: 1px;
+                                        background: root.proto-kind == 1 ? Theme.green-soft : (root.proto-kind == 2 ? Theme.amber-soft : Theme.bg-control);
+                                        border-color: root.proto-kind == 1 ? Theme.green-border : (root.proto-kind == 2 ? Theme.amber-border : Theme.border-hairline);
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            alignment: center;
+                                            Text {
+                                                text: root.proto-label;
+                                                color: root.proto-kind == 1 ? Theme.green-text : (root.proto-kind == 2 ? Theme.amber-text : Theme.text-primary);
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    Text { text: "•"; color: Theme.divider-dot; font-size: 11px; vertical-alignment: center; }
+
+                                    Text {
+                                        text: root.latency-text;
+                                        color: Theme.text-secondary;
+                                        font-size: 12px;
+                                        font-family: "Cascadia Mono";
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text { text: "•"; color: Theme.divider-dot; font-size: 11px; vertical-alignment: center; }
+
+                                    Text {
+                                        text: root.speed-text;
+                                        color: Theme.text-secondary;
+                                        font-size: 12px;
+                                        font-family: "Cascadia Mono";
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+                            }
+
+                            // Conditional Manual / FoxyProxy Copy Box
+                            if root.is-manual-routing : VerticalLayout {
+                                spacing: 6px;
+                                Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                                Rectangle {
+                                    border-radius: 6px;
+                                    background: Theme.bg-base;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    HorizontalLayout {
+                                        padding: 6px;
+                                        padding-left: 8px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            Text { text: "PAC URL"; color: Theme.text-muted; font-size: 10px; }
+                                            Text { text: root.pac-url; color: Theme.text-primary; font-size: 12px; font-family: "Cascadia Mono"; overflow: elide; }
+                                        }
+                                        SmallBtn {
+                                            y: (parent.height - self.height) / 2;
+                                            label: root.t-copy;
+                                            clicked => { root.copy-text(root.pac-url); }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    border-radius: 6px;
+                                    background: Theme.bg-base;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    HorizontalLayout {
+                                        padding: 6px;
+                                        padding-left: 8px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            Text { text: "SOCKS5"; color: Theme.text-muted; font-size: 10px; }
+                                            Text { text: root.socks-addr; color: Theme.text-primary; font-size: 12px; font-family: "Cascadia Mono"; overflow: elide; }
+                                        }
+                                        SmallBtn {
+                                            y: (parent.height - self.height) / 2;
+                                            label: root.t-copy;
+                                            clicked => { root.copy-text(root.socks-addr); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Realistic YouTube Direct vs. Tunnel Test Card
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    horizontal-stretch: 1;
+                                    Rectangle {
+                                        width: 14px;
+                                        height: 14px;
+                                        y: (parent.height - self.height) / 2;
+                                        Path {
+                                            width: 14px;
+                                            height: 14px;
+                                            commands: "M12 14l4-4 M3.34 19a10 10 0 1 1 17.32 0";
+                                            stroke: Theme.accent;
+                                            stroke-width: 2px;
+                                            fill: transparent;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.t-bench-title;
+                                        color: Theme.text-primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                SmallBtn {
+                                    y: (parent.height - self.height) / 2;
+                                    label: root.bench-running ? "..." : root.t-bench-btn;
+                                    enabled: !root.bench-running;
+                                    clicked => { root.run-youtube-test(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 6px;
+                                    background: Theme.bg-base;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 2px;
+                                        Text { text: root.t-bench-direct; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                                        Text { text: root.bench-direct-speed; color: Theme.text-primary; font-size: 15px; font-weight: 600; font-family: "Cascadia Mono"; }
+                                        Text { text: root.bench-direct-lat; color: Theme.text-secondary; font-size: 12px; font-family: "Cascadia Mono"; }
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 6px;
+                                    background: Theme.bg-base;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 2px;
+                                        Text { text: root.t-bench-tunnel; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                                        Text { text: root.bench-tunnel-speed; color: Theme.text-primary; font-size: 15px; font-weight: 600; font-family: "Cascadia Mono"; }
+                                        Text { text: root.bench-tunnel-lat; color: Theme.text-secondary; font-size: 12px; font-family: "Cascadia Mono"; }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: 6px;
+                                background: root.bench-verdict-kind == 1 ? Theme.green-soft : Theme.bg-base;
+                                border-width: 1px;
+                                border-color: root.bench-verdict-kind == 1 ? Theme.green-border : Theme.border-hairline;
+
+                                HorizontalLayout {
+                                    padding: 6px;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: root.bench-verdict;
+                                        color: root.bench-verdict-kind == 1 ? Theme.green-text : Theme.text-secondary;
+                                        font-size: 12px;
+                                        font-weight: 500;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    if root.bench-verdict-kind == 1 : Rectangle {
+                                        width: 13px;
+                                        height: 13px;
+                                        y: (parent.height - self.height) / 2;
+                                        Path {
+                                            width: 13px;
+                                            height: 13px;
+                                            commands: "M20 6L9 17l-5-5";
+                                            stroke: Theme.green-text;
+                                            stroke-width: 2px;
+                                            fill: transparent;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ───── TAB 1: LIVE TRAFFIC LOG ─────
+            if root.active-tab == 1 : VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+
+                // Top Control Bar
+                Rectangle {
+                    border-radius: 8px;
+                    background: Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-hairline;
+
+                    HorizontalLayout {
+                        padding: 8px;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            CompactSwitch {
+                                checked: root.traffic-video-only;
+                                y: (parent.height - self.height) / 2;
+                                toggled => {
+                                    root.traffic-video-only = !root.traffic-video-only;
+                                    root.toggle-traffic-video-only(root.traffic-video-only);
+                                }
+                            }
+                            Text {
+                                text: root.t-traffic-video-only;
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            CompactSwitch {
+                                checked: root.traffic-logging-enabled;
+                                y: (parent.height - self.height) / 2;
+                                toggled => { root.toggle-traffic-logging(!root.traffic-logging-enabled); }
+                            }
+                            Text {
+                                text: root.t-traffic-logging;
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        SmallBtn {
+                            label: root.t-traffic-clear;
+                            min-width: 52px;
+                            clicked => { root.clear-traffic-log(); }
+                        }
+                    }
+                }
+
+                // Conditional Paused Hint
+                if !root.traffic-logging-enabled : Rectangle {
+                    height: 28px;
+                    border-radius: 6px;
+                    background: Theme.amber-soft;
+                    border-width: 1px;
+                    border-color: Theme.amber-border;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+                        Rectangle {
+                            width: 12px;
+                            height: 12px;
+                            y: (parent.height - self.height) / 2;
+                            Path {
+                                width: 12px;
+                                height: 12px;
+                                commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M10 15V9 M14 15V9";
+                                stroke: Theme.amber-text;
+                                stroke-width: 2px;
+                                fill: transparent;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                            }
+                        }
+                        Text {
+                            text: root.t-traffic-paused-hint;
+                            color: Theme.amber-text;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+
+                // Live SOCKS5 List Card
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 8px;
+                    background: Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-hairline;
+                    clip: true;
+
+                    VerticalLayout {
+                        spacing: 0px;
+
+                        Rectangle {
+                            height: 26px;
+                            background: Theme.bg-surface;
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                alignment: space-between;
+                                Text {
+                                    text: root.t-traffic-list-head;
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-family: "Cascadia Mono";
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: root.traffic-count-text;
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-family: "Cascadia Mono";
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                        if root.traffic-rows.length == 0 : Rectangle {
+                            vertical-stretch: 1;
+                            Text {
+                                text: root.t-traffic-empty;
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.traffic-rows.length > 0 : Flickable {
+                            vertical-stretch: 1;
+                            content-height: traffic-col.preferred-height + 8px;
+                            traffic-col := VerticalLayout {
+                                width: parent.width;
+                                padding: 4px;
+                                spacing: 2px;
+
+                                for row in root.traffic-rows : Rectangle {
+                                    height: 28px;
+                                    border-radius: 5px;
+                                    border-width: row-fs.has-focus ? 1px : (row-ta.has-hover ? 1px : 0px);
+                                    border-color: row-fs.has-focus ? Theme.accent : Theme.border-hairline;
+                                    background: row-ta.pressed ? Theme.bg-control-active : (row-ta.has-hover ? Theme.bg-control : transparent);
+
+                                    row-fs := FocusScope {
+                                        key-pressed(event) => {
+                                            if (event.text == " " || event.text == "\n") {
+                                                root.copy-traffic-target(row.target);
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
+                                    row-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.copy-traffic-target(row.target); }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: row.timestamp;
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                            font-family: "Cascadia Mono";
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: row.target;
+                                            color: row.is-video ? Theme.accent-text : Theme.text-primary;
+                                            font-size: 11px;
+                                            font-family: "Cascadia Mono";
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Rectangle {
+                                            height: 20px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 4px;
+                                            border-width: 1px;
+                                            background: row.is-error ? Theme.red-soft : Theme.green-soft;
+                                            border-color: row.is-error ? Theme.red-border : Theme.green-border;
+
+                                            HorizontalLayout {
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                Text {
+                                                    text: row.is-error ? root.t-traffic-error : root.t-traffic-tunnel;
+                                                    color: row.is-error ? Theme.red-text : Theme.green-text;
+                                                    font-size: 10px;
+                                                    font-weight: 600;
+                                                    font-family: "Cascadia Mono";
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 2px;
+                    padding-right: 2px;
+                    spacing: 6px;
+                    alignment: space-between;
+                    Text {
+                        text: root.t-traffic-copy-hint;
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    SmallBtn {
+                        label: root.t-traffic-copy-all;
+                        enabled: root.traffic-rows.length > 0;
+                        min-width: 72px;
+                        clicked => { root.copy-all-traffic(); }
+                    }
+                    SmallBtn {
+                        label: root.t-traffic-export-txt;
+                        enabled: root.traffic-rows.length > 0;
+                        min-width: 68px;
+                        clicked => { root.export-traffic-txt(); }
+                    }
+                }
+            }
+
+            // ───── TAB 2: SETTINGS ─────
+            if root.active-tab == 2 : Flickable {
+                content-height: settings-col.preferred-height + 16px;
+                settings-col := VerticalLayout {
+                    width: parent.width;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-bottom: 12px;
+                    spacing: 10px;
+
+                    // Routing / Protocol / Multiplex Card
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: root.t-routing-mode; color: Theme.text-primary; font-size: 13px; }
+                                Rectangle {
+                                    height: 32px;
+                                    border-radius: 6px;
+                                    background: Theme.bg-base;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 3px;
+                                        SegmentBtn {
+                                            label: root.t-routing-auto;
+                                            active: root.routing-mode == 0;
+                                            clicked => { root.set-routing-mode(0); }
+                                        }
+                                        SegmentBtn {
+                                            label: root.t-routing-manual;
+                                            active: root.routing-mode == 1;
+                                            clicked => { root.set-routing-mode(1); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: root.t-protocol; color: Theme.text-primary; font-size: 13px; }
+                                Rectangle {
+                                    height: 32px;
+                                    border-radius: 6px;
+                                    background: Theme.bg-base;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 3px;
+                                        SegmentBtn { label: "Auto"; active: root.protocol-mode == 0; clicked => { root.set-protocol-mode(0); } }
+                                        SegmentBtn { label: "HTTP/3"; active: root.protocol-mode == 1; clicked => { root.set-protocol-mode(1); } }
+                                        SegmentBtn { label: "HTTP/2"; active: root.protocol-mode == 2; clicked => { root.set-protocol-mode(2); } }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    Text { text: root.t-multiplex; color: Theme.text-primary; font-size: 13px; }
+                                    Text { text: root.t-multiplex-hint; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                                }
+                                Rectangle {
+                                    width: 128px;
+                                    height: 32px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 6px;
+                                    background: Theme.bg-base;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+                                        SegmentBtn { label: "1"; active: root.multiplex == 1; clicked => { root.set-multiplex(1); } }
+                                        SegmentBtn { label: "2"; active: root.multiplex == 2; clicked => { root.set-multiplex(2); } }
+                                        SegmentBtn { label: "3"; active: root.multiplex == 3; clicked => { root.set-multiplex(3); } }
+                                        SegmentBtn { label: "4"; active: root.multiplex == 4; clicked => { root.set-multiplex(4); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Startup & Language Card
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: root.t-win-start; color: Theme.text-primary; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                CompactSwitch { y: (parent.height - self.height) / 2; checked: root.start-with-windows; toggled => { root.set-start-with-windows(!root.start-with-windows); } }
+                            }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: root.t-auto-connect; color: Theme.text-primary; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                CompactSwitch { y: (parent.height - self.height) / 2; checked: root.auto-connect; toggled => { root.set-auto-connect(!root.auto-connect); } }
+                            }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: root.t-start-minimized; color: Theme.text-primary; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                CompactSwitch { y: (parent.height - self.height) / 2; checked: root.start-minimized; toggled => { root.set-start-minimized(!root.start-minimized); } }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: root.t-language; color: Theme.text-primary; font-size: 13px; }
+                                Rectangle {
+                                    border-radius: 6px;
+                                    background: Theme.bg-base;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    VerticalLayout {
+                                        padding: 3px;
+                                        spacing: 3px;
+                                        HorizontalLayout {
+                                            spacing: 3px;
+                                            SegmentBtn { label: "TR"; active: root.active-lang == "tr"; clicked => { root.set-language("tr"); } }
+                                            SegmentBtn { label: "EN"; active: root.active-lang == "en"; clicked => { root.set-language("en"); } }
+                                            SegmentBtn { label: "ES"; active: root.active-lang == "es"; clicked => { root.set-language("es"); } }
+                                            SegmentBtn { label: "DE"; active: root.active-lang == "de"; clicked => { root.set-language("de"); } }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 3px;
+                                            SegmentBtn { label: "FR"; active: root.active-lang == "fr"; clicked => { root.set-language("fr"); } }
+                                            SegmentBtn { label: "RU"; active: root.active-lang == "ru"; clicked => { root.set-language("ru"); } }
+                                            SegmentBtn { label: "PT"; active: root.active-lang == "pt"; clicked => { root.set-language("pt"); } }
+                                            SegmentBtn { label: "中文"; active: root.active-lang == "zh-CN"; clicked => { root.set-language("zh-CN"); } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Updates Card
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    Text { text: root.t-check-updates; color: Theme.text-primary; font-size: 13px; overflow: elide; }
+                                    Text {
+                                        text: "Fluxway " + root.app-version + " • usque " + root.usque-version;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                                SmallBtn {
+                                    y: (parent.height - self.height) / 2;
+                                    label: root.update-checking ? "..." : root.t-check-btn;
+                                    enabled: !root.update-checking;
+                                    clicked => { root.check-updates(); }
+                                }
+                            }
+
+                            if root.usque-update-available : HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+                                Text {
+                                    text: "usque " + root.usque-latest-label;
+                                    color: Theme.accent;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                SmallBtn {
+                                    y: (parent.height - self.height) / 2;
+                                    label: root.usque-updating ? "..." : root.t-update-usque;
+                                    accent: true;
+                                    enabled: !root.usque-updating;
+                                    clicked => { root.update-usque(); }
+                                }
+                            }
+
+                            if root.update-status-note != "" : Text {
+                                text: root.update-status-note;
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Fluxway " + root.app-version + " • Diniboy1123/usque (MIT) • Made with Slint";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // ───── TAB 3: WARNING-GUARDED ADVANCED ─────
+            if root.active-tab == 3 && !root.advanced-unlocked : VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-bottom: 12px;
+                padding-top: 0px;
+                Rectangle {
+                    border-radius: 8px;
+                    background: Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-hairline;
+
+                    VerticalLayout {
+                        padding: 24px;
+                        spacing: 12px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 42px;
+                                height: 42px;
+                                border-radius: 8px;
+                                background: Theme.amber-soft;
+                                border-width: 1px;
+                                border-color: Theme.amber-border;
+                                Path {
+                                    width: 20px;
+                                    height: 20px;
+                                    x: 11px;
+                                    y: 11px;
+                                    commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z M12 8v4 M12 16h.01";
+                                    stroke: Theme.amber;
+                                    stroke-width: 2px;
+                                    fill: transparent;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.t-adv-gate-title;
+                            color: Theme.text-primary;
+                            font-size: 14px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: root.t-adv-gate-desc;
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            SmallBtn {
+                                label: root.t-adv-gate-open;
+                                accent: true;
+                                min-width: 120px;
+                                clicked => { root.advanced-unlocked = true; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.active-tab == 3 && root.advanced-unlocked : Flickable {
+                content-height: adv-col.preferred-height + 16px;
+                adv-col := VerticalLayout {
+                    width: parent.width;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-bottom: 12px;
+                    spacing: 10px;
+
+                    // Custom Domains, IPv6, Endpoint, WARP Identity
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: root.t-custom-domains; color: Theme.text-primary; font-size: 13px; }
+
+                                if root.custom-domains.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    for dom[idx] in root.custom-domains : Rectangle {
+                                        height: 28px;
+                                        border-radius: 6px;
+                                        background: Theme.bg-base;
+                                        border-width: 1px;
+                                        border-color: Theme.border-hairline;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 4px;
+                                            spacing: 6px;
+                                            Text {
+                                                text: dom;
+                                                color: Theme.text-primary;
+                                                font-size: 12px;
+                                                font-family: "Cascadia Mono";
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                            }
+                                            Rectangle {
+                                                width: 20px;
+                                                height: 20px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 4px;
+                                                border-width: del-fs.has-focus ? 1px : 0px;
+                                                border-color: Theme.accent;
+                                                background: del-ta.pressed ? Theme.red-pressed : (del-ta.has-hover ? Theme.red-soft : transparent);
+                                                del-fs := FocusScope {
+                                                    key-pressed(event) => {
+                                                        if (event.text == " " || event.text == "\n") {
+                                                            root.remove-domain(idx);
+                                                            return accept;
+                                                        }
+                                                        return reject;
+                                                    }
+                                                }
+                                                del-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.remove-domain(idx); }
+                                                }
+                                                Text {
+                                                    text: "×";
+                                                    color: del-ta.has-hover ? Theme.red-text : Theme.text-muted;
+                                                    font-size: 13px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 28px;
+                                        border-radius: 6px;
+                                        background: Theme.bg-base;
+                                        border-width: 1px;
+                                        border-color: dom-input.has-focus ? Theme.accent : Theme.border-strong;
+
+                                        dom-input := TextInput {
+                                            x: 8px;
+                                            width: parent.width - 16px;
+                                            height: parent.height;
+                                            vertical-alignment: center;
+                                            color: Theme.text-primary;
+                                            font-size: 12px;
+                                            font-family: "Cascadia Mono";
+                                            single-line: true;
+                                            accepted => {
+                                                root.add-domain(self.text);
+                                                self.text = "";
+                                            }
+                                        }
+                                        if dom-input.text == "" : Text {
+                                            x: 8px;
+                                            width: parent.width - 16px;
+                                            text: root.t-domain-placeholder;
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            height: parent.height;
+                                        }
+                                    }
+                                    SmallBtn {
+                                        y: (parent.height - self.height) / 2;
+                                        label: root.t-add;
+                                        clicked => {
+                                            root.add-domain(dom-input.text);
+                                            dom-input.text = "";
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    Text { text: "IPv6"; color: Theme.text-primary; font-size: 13px; }
+                                    Text { text: root.t-ipv6-hint; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                                }
+                                CompactSwitch { y: (parent.height - self.height) / 2; checked: root.ipv6-enabled; toggled => { root.set-ipv6(!root.ipv6-enabled); } }
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: root.t-custom-endpoint; color: Theme.text-primary; font-size: 13px; overflow: elide; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 28px;
+                                        border-radius: 6px;
+                                        background: Theme.bg-base;
+                                        border-width: 1px;
+                                        border-color: ep-input.has-focus ? Theme.accent : Theme.border-strong;
+
+                                        ep-input := TextInput {
+                                            x: 8px;
+                                            width: parent.width - 16px;
+                                            height: parent.height;
+                                            vertical-alignment: center;
+                                            color: Theme.text-primary;
+                                            font-size: 12px;
+                                            font-family: "Cascadia Mono";
+                                            single-line: true;
+                                            text <=> root.custom-endpoint;
+                                            accepted => { root.set-custom-endpoint(self.text); }
+                                        }
+                                        if ep-input.text == "" : Text {
+                                            x: 8px;
+                                            width: parent.width - 16px;
+                                            text: root.t-endpoint-placeholder;
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            height: parent.height;
+                                        }
+                                    }
+                                    SmallBtn {
+                                        y: (parent.height - self.height) / 2;
+                                        label: root.t-save;
+                                        clicked => { root.set-custom-endpoint(ep-input.text); }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    Text { text: root.t-warp-identity; color: Theme.text-primary; font-size: 13px; }
+                                    Text { text: root.t-warp-cooldown; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                                }
+                                SmallBtn {
+                                    y: (parent.height - self.height) / 2;
+                                    label: root.t-new-warp-id;
+                                    clicked => { root.regen-warp-identity(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Collapsible Mini Log & Masked Diagnostics
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                height: 24px;
+                                border-radius: 4px;
+                                border-width: log-fs.has-focus ? 1px : 0px;
+                                border-color: Theme.accent;
+                                background: log-ta.pressed ? Theme.bg-control-active : (log-ta.has-hover ? Theme.hover-subtle : transparent);
+                                log-fs := FocusScope {
+                                    key-pressed(event) => {
+                                        if (event.text == " " || event.text == "\n") {
+                                            root.log-expanded = !root.log-expanded;
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                                log-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.log-expanded = !root.log-expanded; }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 4px;
+                                    padding-right: 4px;
+                                    alignment: space-between;
+                                    Text {
+                                        text: root.t-mini-log;
+                                        color: Theme.text-primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 14px;
+                                        height: 14px;
+                                        y: (parent.height - self.height) / 2;
+                                        Path {
+                                            width: 14px;
+                                            height: 14px;
+                                            commands: root.log-expanded ? "M18 15l-6-6-6 6" : "M6 9l6 6 6-6";
+                                            stroke: Theme.text-secondary;
+                                            stroke-width: 2px;
+                                            fill: transparent;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.log-expanded : Rectangle {
+                                height: 112px;
+                                border-radius: 6px;
+                                background: Theme.bg-log;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+                                clip: true;
+
+                                Flickable {
+                                    content-height: log-txt.preferred-height + 12px;
+                                    log-txt := Text {
+                                        x: 8px;
+                                        y: 6px;
+                                        width: parent.width - 16px;
+                                        text: root.mini-log-text;
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        font-family: "Cascadia Mono";
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+                                Text {
+                                    text: root.t-diag-mask;
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                SmallBtn {
+                                    y: (parent.height - self.height) / 2;
+                                    label: root.t-copy-diag;
+                                    clicked => { root.copy-diagnostics(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Bottom Toast Overlay
+    if root.toast-text != "" : Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 38px;
+        max-width: parent.width - 24px;
+        height: 28px;
+        border-radius: 14px;
+        background: Theme.toast-bg;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            Text {
+                text: root.toast-text;
+                color: Theme.text-primary;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

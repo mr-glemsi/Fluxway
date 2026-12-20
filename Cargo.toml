@@ -1,0 +1,50 @@
+[package]
+name = "fluxway"
+version = "0.1.0"
+edition = "2021"
+authors = ["mr-glemsi"]
+description = "Ultra-lightweight YouTube CDN & MASQUE tunnel manager for Windows 11"
+license = "MIT"
+repository = "https://github.com/mr-glemsi/Fluxway"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-skia-software", "compat-1-2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"] }
+ureq = { version = "3", default-features = false, features = ["native-tls", "socks-proxy", "json", "gzip"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+slint-build = "1.19"
+image = { version = "0.25", default-features = false, features = ["png"] }
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_Networking_WinInet",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_System_IO",
+    "Win32_System_Power",
+    "Win32_Globalization",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
+panic = "unwind"

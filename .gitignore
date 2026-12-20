@@ -1,0 +1,17 @@
+# Build & packaging outputs
+/target/
+/dist/
+*.pdb
+
+# Source artwork & temporary UI previews
+assets/icon_source.png
+ui-preview.html
+
+# Runtime state, secrets & downloaded engine
+settings.json
+config.json
+pac_backup.json
+usque.exe
+usque_version.txt
+portable.flag
+*.log
