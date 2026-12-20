@@ -29,7 +29,7 @@ Fluxway routes **only YouTube CDN domains** (and any custom domains you add) thr
 > - **Who this IS for:** Users whose ISP throttles YouTube CDN (`googlevideo.com`) single-stream speeds (especially during peak hours), suffers from UDP/QUIC drops, or has poor peering that prevents smooth 4K playback.
 > - **Not a magic speed booster:** Fluxway cannot increase your ISP plan bandwidth. If your direct route to YouTube is already clean, tunneling will add extra latency (ms). Verify in ~5 seconds using the built-in **YouTube Tunnel Test (Direct vs. Tunnel)** before leaving it enabled.
 > - **Not a full-system VPN or privacy tool:** Fluxway does **not** encrypt all system traffic, hide your IP on other websites, or act as a general-purpose censorship/DPI bypass tool. Only YouTube domains (`youtube.com`, `googlevideo.com`, `ytimg.com`, `ggpht.com`, `youtu.be`) and custom domains you explicitly add in **Advanced** are tunneled.
-> - **Games and everything else stay `DIRECT`:** Games (CS2, Rust, etc.), downloads, and all other websites bypass the tunnel completely — zero impact on game ping.
+> - **Games and everything else stay `DIRECT`:** Games , downloads, and all other websites bypass the tunnel completely — zero impact on game ping.
 
 ## Install
 
