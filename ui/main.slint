@@ -160,7 +160,7 @@ export component MainWindow inherits Window {
     in-out property <string> toast-text: "";
 
     // Version & Update Banner (0=hidden, 1=prompt, 2=downloading, 3=ready)
-    in property <string> app-version: "v0.1.0";
+    in property <string> app-version: "v0.2.0";
     in property <string> usque-version: "missing";
     in property <int> update-stage: 0;
     in property <string> update-message: "";
@@ -298,6 +298,7 @@ export component MainWindow inherits Window {
     callback set-ipv6(bool);
     callback set-custom-endpoint(string);
     callback regen-warp-identity();
+    callback unlock-advanced();
     callback copy-diagnostics();
     callback toggle-traffic-video-only(bool);
     callback toggle-traffic-logging(bool);
@@ -1336,6 +1337,29 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    // Diagnostics Card
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            alignment: space-between;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: root.t-copy-diag; color: Theme.text-primary; font-size: 13px; overflow: elide; }
+                                Text { text: root.t-diag-mask; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                            }
+                            SmallBtn {
+                                y: (parent.height - self.height) / 2;
+                                label: root.t-copy;
+                                clicked => { root.copy-diagnostics(); }
+                            }
+                        }
+                    }
+
                     // Updates Card
                     Rectangle {
                         border-radius: 8px;
@@ -1467,7 +1491,10 @@ export component MainWindow inherits Window {
                                 label: root.t-adv-gate-open;
                                 accent: true;
                                 min-width: 120px;
-                                clicked => { root.advanced-unlocked = true; }
+                                clicked => {
+                                    root.advanced-unlocked = true;
+                                    root.unlock-advanced();
+                                }
                             }
                         }
                     }
@@ -1751,24 +1778,6 @@ export component MainWindow inherits Window {
                                         font-family: "Cascadia Mono";
                                         wrap: word-wrap;
                                     }
-                                }
-                            }
-
-                            HorizontalLayout {
-                                alignment: space-between;
-                                spacing: 8px;
-                                Text {
-                                    text: root.t-diag-mask;
-                                    color: Theme.text-muted;
-                                    font-size: 11px;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                    overflow: elide;
-                                }
-                                SmallBtn {
-                                    y: (parent.height - self.height) / 2;
-                                    label: root.t-copy-diag;
-                                    clicked => { root.copy-diagnostics(); }
                                 }
                             }
                         }

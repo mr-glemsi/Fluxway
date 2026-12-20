@@ -18,7 +18,7 @@ use crate::network::http::build_http_agent;
 
 const FLUXWAY_RELEASES_API: &str = "https://api.github.com/repos/mr-glemsi/Fluxway/releases/latest";
 const USQUE_RELEASES_API: &str = "https://api.github.com/repos/Diniboy1123/usque/releases/latest";
-const USER_AGENT: &str = "Fluxway/0.1.0";
+const USER_AGENT: &str = "Fluxway/0.2.0";
 
 #[derive(Debug, Deserialize)]
 struct GithubRelease {

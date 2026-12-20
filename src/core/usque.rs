@@ -23,7 +23,7 @@ use crate::network::ports::allocate_distinct_ports;
 use crate::win32::job_object::JobObject;
 
 const USQUE_RELEASES_API: &str = "https://api.github.com/repos/Diniboy1123/usque/releases/latest";
-const USER_AGENT: &str = "Fluxway/0.1.0";
+const USER_AGENT: &str = "Fluxway/0.2.0";
 
 #[derive(Debug, Deserialize)]
 struct GithubRelease {

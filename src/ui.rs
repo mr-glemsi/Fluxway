@@ -517,7 +517,19 @@ fn bind_callbacks(window: &MainWindow, controller: &Arc<Controller>, updater: &A
         });
     }
 
-    // Advanced: copy masked diagnostics
+    // Persist Advanced warning acceptance so it is shown only once.
+    {
+        let ctrl = Arc::clone(controller);
+        window.on_unlock_advanced(move || {
+            let mut st = ctrl.settings();
+            if !st.advanced_unlocked {
+                st.advanced_unlocked = true;
+                let _ = ctrl.update_settings(st);
+            }
+        });
+    }
+
+    // Copy masked diagnostics
     {
         let ctrl = Arc::clone(controller);
         window.on_copy_diagnostics(move || {
@@ -932,6 +944,7 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
         w.set_active_lang(settings.language.clone().into());
 
         // Advanced
+        w.set_advanced_unlocked(settings.advanced_unlocked);
         let domain_vec: Vec<SharedString> = settings
             .custom_domains
             .iter()
