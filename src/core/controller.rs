@@ -25,6 +25,7 @@ use crate::win32::util::unix_now_secs;
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const PROXY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 pub type StateListener = Arc<dyn Fn(TrayIconColor, String) + Send + Sync>;
 
@@ -46,6 +47,9 @@ struct Inner {
     pause_generation: u64,
     connect_generation: u64,
     test_running: bool,
+    usque_version: String,
+    manual_proxy_conflict: bool,
+    last_proxy_check: Instant,
 }
 
 pub struct Controller {
@@ -64,6 +68,12 @@ impl Controller {
     pub fn new(paths: AppPaths, settings: Settings, logger: Logger) -> Arc<Self> {
         let initial_socks = settings.preferred_socks_port;
         let initial_pac = settings.preferred_pac_port;
+        let initial_traffic_enabled = settings.traffic_logging_enabled;
+        let initial_usque_ver =
+            UsqueManager::installed_version(&paths).unwrap_or_else(|| "missing".to_string());
+        let initial_proxy_conflict = is_manual_proxy_enabled();
+        let traffic_log = TrafficLog::new();
+        traffic_log.set_enabled(initial_traffic_enabled);
         let ctrl = Arc::new(Self {
             paths,
             logger,
@@ -85,12 +95,15 @@ impl Controller {
                 pause_generation: 0,
                 connect_generation: 0,
                 test_running: false,
+                usque_version: initial_usque_ver,
+                manual_proxy_conflict: initial_proxy_conflict,
+                last_proxy_check: Instant::now(),
             }),
             wake_cv: Condvar::new(),
             shutdown_flag: AtomicBool::new(false),
             cancel_connect: AtomicBool::new(false),
             internal_socks_port: Arc::new(AtomicU16::new(0)),
-            traffic_log: TrafficLog::new(),
+            traffic_log,
             listeners: Mutex::new(Vec::new()),
         });
 
@@ -124,12 +137,16 @@ impl Controller {
         }
 
         let (connected, proto, fallback, settings) = match self.inner.lock() {
-            Ok(g) => (
-                g.should_stay_connected && g.status.is_connected(),
-                g.active_protocol,
-                g.fallback_active,
-                g.settings.clone(),
-            ),
+            Ok(mut g) => {
+                g.settings.traffic_logging_enabled = enabled;
+                let _ = g.settings.save(&self.paths.settings_json());
+                (
+                    g.should_stay_connected && g.status.is_connected(),
+                    g.active_protocol,
+                    g.fallback_active,
+                    g.settings.clone(),
+                )
+            }
             Err(_) => return,
         };
 
@@ -168,34 +185,55 @@ impl Controller {
             .unwrap_or_default()
     }
 
+    pub fn refresh_usque_version_cache(&self) {
+        let ver = UsqueManager::installed_version(&self.paths)
+            .unwrap_or_else(|| "missing".to_string());
+        if let Ok(mut g) = self.inner.lock() {
+            g.usque_version = ver;
+        }
+    }
+
     pub fn snapshot(&self) -> AppSnapshot {
-        let (status, socks_port, pac_port, telemetry, last_test) = match self.inner.lock() {
-            Ok(g) => (
-                g.status.clone(),
-                g.socks_port,
-                g.pac_port,
-                g.telemetry,
-                g.last_test.clone(),
-            ),
-            Err(_) => (
-                TunnelStatus::Error("state poisoned".to_string()),
-                0,
-                0,
-                TelemetrySnapshot::default(),
-                None,
-            ),
-        };
+        let (status, socks_port, pac_port, telemetry, last_test, usque_version, mut manual_proxy_conflict, needs_proxy_refresh) =
+            match self.inner.lock() {
+                Ok(g) => (
+                    g.status.clone(),
+                    g.socks_port,
+                    g.pac_port,
+                    g.telemetry,
+                    g.last_test.clone(),
+                    g.usque_version.clone(),
+                    g.manual_proxy_conflict,
+                    g.last_proxy_check.elapsed() >= PROXY_CHECK_INTERVAL,
+                ),
+                Err(_) => (
+                    TunnelStatus::Error("state poisoned".to_string()),
+                    0,
+                    0,
+                    TelemetrySnapshot::default(),
+                    None,
+                    "missing".to_string(),
+                    false,
+                    false,
+                ),
+            };
+
+        if needs_proxy_refresh {
+            manual_proxy_conflict = is_manual_proxy_enabled();
+            if let Ok(mut g) = self.inner.lock() {
+                g.manual_proxy_conflict = manual_proxy_conflict;
+                g.last_proxy_check = Instant::now();
+            }
+        }
 
         let pac_url = format!("http://127.0.0.1:{pac_port}/proxy.pac");
-        let usque_version =
-            UsqueManager::installed_version(&self.paths).unwrap_or_else(|| "missing".to_string());
 
         AppSnapshot {
             status,
             socks_port,
             pac_port,
             pac_url,
-            manual_proxy_conflict: is_manual_proxy_enabled(),
+            manual_proxy_conflict,
             telemetry,
             usque_version,
             last_test,
@@ -285,6 +323,7 @@ impl Controller {
                 self.set_status(TunnelStatus::Error(e));
                 return;
             }
+            self.refresh_usque_version_cache();
             if self.is_connect_cancelled(gen) {
                 return;
             }
@@ -334,6 +373,12 @@ impl Controller {
                     break;
                 }
                 thread::sleep(Duration::from_millis(350));
+            }
+            // First probe absorbs the cold QUIC/TLS handshake; always run one warm follow-up for real RTT.
+            if initial_rtt.is_some() && !self.is_connect_cancelled(gen) {
+                if let Ok(warm_rtt) = probe_socks5_health(internal_port, Duration::from_secs(2)) {
+                    initial_rtt = Some(warm_rtt);
+                }
             }
             if let Ok(mut g) = self.inner.lock() {
                 g.telemetry.latency_ms = initial_rtt;
@@ -433,12 +478,22 @@ impl Controller {
         match settings.routing_mode {
             RoutingMode::AutoSystemPac => {
                 apply_system_pac(&self.paths, &pac_url)?;
-                if is_manual_proxy_enabled() {
+                let conflict = is_manual_proxy_enabled();
+                if let Ok(mut g) = self.inner.lock() {
+                    g.manual_proxy_conflict = conflict;
+                    g.last_proxy_check = Instant::now();
+                }
+                if conflict {
                     self.logger.warn("Manual proxy (ProxyEnable=1) is active; PAC may be overridden.");
                 }
             }
             RoutingMode::ManualFoxyProxy => {
                 let _ = cleanup_pac_if_owned(&self.paths);
+                let conflict = is_manual_proxy_enabled();
+                if let Ok(mut g) = self.inner.lock() {
+                    g.manual_proxy_conflict = conflict;
+                    g.last_proxy_check = Instant::now();
+                }
             }
         }
 
@@ -476,6 +531,29 @@ impl Controller {
         self.logger.info("Tunnel disconnected.");
     }
 
+    pub fn disconnect_async(self: &Arc<Self>) {
+        self.cancel_connect.store(true, Ordering::Release);
+        if let Ok(mut g) = self.inner.lock() {
+            g.should_stay_connected = false;
+            g.pause_generation = g.pause_generation.wrapping_add(1);
+            g.connect_generation = g.connect_generation.wrapping_add(1);
+            g.consecutive_failures = 0;
+            g.fallback_active = false;
+            g.last_io = None;
+            g.telemetry = TelemetrySnapshot::default();
+        }
+        self.set_status(TunnelStatus::Disconnected);
+        self.wake_cv.notify_all();
+
+        let ctrl = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("fluxway-disconnect".to_string())
+            .spawn(move || {
+                ctrl.stop_pipeline();
+                ctrl.logger.info("Tunnel disconnected.");
+            });
+    }
+
     pub fn toggle(self: &Arc<Self>) {
         let connected_or_active = self
             .inner
@@ -483,7 +561,7 @@ impl Controller {
             .map(|g| g.should_stay_connected || g.status.is_connected())
             .unwrap_or(false);
         if connected_or_active {
-            self.disconnect();
+            self.disconnect_async();
         } else {
             self.connect_async(false);
         }
@@ -497,11 +575,12 @@ impl Controller {
                 g.should_stay_connected = false;
                 g.connect_generation = g.connect_generation.wrapping_add(1);
                 g.pause_generation = g.pause_generation.wrapping_add(1);
+                g.last_io = None;
+                g.telemetry = TelemetrySnapshot::default();
                 g.pause_generation
             }
             Err(_) => return,
         };
-        self.stop_pipeline();
         self.set_status(TunnelStatus::Paused {
             resume_at_epoch: resume_at,
         });
@@ -513,20 +592,31 @@ impl Controller {
         let _ = thread::Builder::new()
             .name("fluxway-pause".to_string())
             .spawn(move || {
+                ctrl.stop_pipeline();
                 let deadline = Instant::now() + duration;
-                while Instant::now() < deadline {
-                    if ctrl.shutdown_flag.load(Ordering::Acquire) {
+                loop {
+                    let now = Instant::now();
+                    if now >= deadline || ctrl.shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let guard = match ctrl.inner.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    if guard.pause_generation != pause_gen || !guard.status.is_paused() {
                         return;
                     }
-                    let still_paused = ctrl
-                        .inner
-                        .lock()
-                        .map(|g| g.pause_generation == pause_gen && g.status.is_paused())
-                        .unwrap_or(false);
-                    if !still_paused {
+                    let (g, _) = match ctrl.wake_cv.wait_timeout(guard, remaining) {
+                        Ok(pair) => pair,
+                        Err(_) => return,
+                    };
+                    if ctrl.shutdown_flag.load(Ordering::Acquire)
+                        || g.pause_generation != pause_gen
+                        || !g.status.is_paused()
+                    {
                         return;
                     }
-                    thread::sleep(Duration::from_secs(1));
                 }
                 let should_resume = ctrl
                     .inner
@@ -630,7 +720,7 @@ impl Controller {
         Ok(())
     }
 
-    pub fn update_settings(&self, new_settings: Settings) -> Result<(), String> {
+    pub fn update_settings(self: &Arc<Self>, new_settings: Settings) -> Result<(), String> {
         let clean = new_settings.sanitized();
         let old = self.settings();
         clean.save(&self.paths.settings_json())?;
@@ -641,7 +731,7 @@ impl Controller {
             }
         }
 
-        let (connected, proto, fallback, pac_url) = {
+        let (connected, proto, fallback, pac_url, gen) = {
             let mut g = self
                 .inner
                 .lock()
@@ -652,39 +742,71 @@ impl Controller {
                 s.update_config(g.socks_port, &clean.custom_domains);
                 s.url()
             });
-            (connected, g.active_protocol, g.fallback_active, pac_url)
+            let needs_bg = connected
+                && (old.routing_mode != clean.routing_mode
+                    || old.protocol_mode != clean.protocol_mode
+                    || old.multiplex != clean.multiplex
+                    || old.ipv6_enabled != clean.ipv6_enabled
+                    || old.custom_endpoint != clean.custom_endpoint);
+            let gen = if needs_bg {
+                g.connect_generation = g.connect_generation.wrapping_add(1);
+                Some(g.connect_generation)
+            } else {
+                None
+            };
+            (connected, g.active_protocol, g.fallback_active, pac_url, gen)
         };
 
         if connected {
-            if old.routing_mode != clean.routing_mode {
-                match clean.routing_mode {
-                    RoutingMode::AutoSystemPac => {
-                        if let Some(url) = pac_url {
-                            let _ = apply_system_pac(&self.paths, &url);
+            if let Some(reconfig_gen) = gen {
+                let routing_changed = old.routing_mode != clean.routing_mode;
+                let needs_restart = old.protocol_mode != clean.protocol_mode
+                    || old.multiplex != clean.multiplex
+                    || old.ipv6_enabled != clean.ipv6_enabled
+                    || old.custom_endpoint != clean.custom_endpoint;
+                let ctrl = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("fluxway-reconfig".to_string())
+                    .spawn(move || {
+                        if ctrl.is_connect_cancelled(reconfig_gen) {
+                            return;
                         }
-                    }
-                    RoutingMode::ManualFoxyProxy => {
-                        let _ = cleanup_pac_if_owned(&self.paths);
-                    }
-                }
-            }
+                        if routing_changed {
+                            match clean.routing_mode {
+                                RoutingMode::AutoSystemPac => {
+                                    if let Some(url) = pac_url {
+                                        let _ = apply_system_pac(&ctrl.paths, &url);
+                                    }
+                                }
+                                RoutingMode::ManualFoxyProxy => {
+                                    let _ = cleanup_pac_if_owned(&ctrl.paths);
+                                }
+                            }
+                            let conflict = is_manual_proxy_enabled();
+                            if let Ok(mut g) = ctrl.inner.lock() {
+                                g.manual_proxy_conflict = conflict;
+                                g.last_proxy_check = Instant::now();
+                            }
+                        }
 
-            let needs_restart = old.protocol_mode != clean.protocol_mode
-                || old.multiplex != clean.multiplex
-                || old.ipv6_enabled != clean.ipv6_enabled
-                || old.custom_endpoint != clean.custom_endpoint;
-            if needs_restart {
-                let target_proto = match clean.protocol_mode {
-                    ProtocolMode::Auto => proto,
-                    ProtocolMode::Http3 => ActiveProtocol::Http3,
-                    ProtocolMode::Http2 => ActiveProtocol::Http2,
-                };
-                let target_fallback = clean.protocol_mode == ProtocolMode::Auto && fallback;
-                let _ = self.start_pipeline(target_proto, target_fallback, &clean);
-                self.set_status(TunnelStatus::Connected {
-                    protocol: target_proto,
-                    fallback: target_fallback,
-                });
+                        if needs_restart && !ctrl.is_connect_cancelled(reconfig_gen) {
+                            let target_proto = match clean.protocol_mode {
+                                ProtocolMode::Auto => proto,
+                                ProtocolMode::Http3 => ActiveProtocol::Http3,
+                                ProtocolMode::Http2 => ActiveProtocol::Http2,
+                            };
+                            let target_fallback = clean.protocol_mode == ProtocolMode::Auto && fallback;
+                            let _ = ctrl.start_pipeline(target_proto, target_fallback, &clean);
+                            if !ctrl.is_connect_cancelled(reconfig_gen) {
+                                ctrl.set_status(TunnelStatus::Connected {
+                                    protocol: target_proto,
+                                    fallback: target_fallback,
+                                });
+                            }
+                        } else {
+                            ctrl.notify_listener();
+                        }
+                    });
             }
         }
 
@@ -730,6 +852,9 @@ impl Controller {
                     result.verdict, result.detail
                 ));
                 if let Ok(mut g) = ctrl.inner.lock() {
+                    if let Some(t_lat) = result.tunnel_latency_ms {
+                        g.telemetry.latency_ms = Some(t_lat);
+                    }
                     g.last_test = Some(result);
                 }
             });

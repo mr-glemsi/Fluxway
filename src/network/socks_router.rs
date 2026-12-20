@@ -17,7 +17,7 @@ use crate::network::traffic_log::{TrafficLog, TrafficStatus};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const RELAY_BUF_SIZE: usize = 128 * 1024;
+const RELAY_BUF_SIZE: usize = 256 * 1024;
 
 /// High-throughput async Tokio SOCKS5 router that decouples the browser/PAC-facing
 /// `public_port` from `usque`'s internal dynamic port (`Arc<AtomicU16>`).

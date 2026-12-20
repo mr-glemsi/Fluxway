@@ -368,6 +368,7 @@ impl Updater {
                 let res = UsqueManager::download_latest(&this.paths, &this.logger, |_p| {});
                 match res {
                     Ok(()) => {
+                        controller.refresh_usque_version_cache();
                         if let Ok(mut g) = this.state.lock() {
                             g.usque_update_available = false;
                             g.usque_updating = false;

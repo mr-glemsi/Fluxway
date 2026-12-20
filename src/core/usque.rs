@@ -1,11 +1,12 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -262,8 +263,12 @@ impl UsqueManager {
             return Err("config.json missing".to_string());
         }
 
-        let (effective_cfg, connect_port) =
-            prepare_effective_config(opts.paths, opts.custom_endpoint)?;
+        let (effective_cfg, connect_port) = prepare_effective_config(
+            opts.paths,
+            opts.custom_endpoint,
+            opts.ipv6_enabled,
+            opts.logger,
+        )?;
 
         let mux = opts.multiplex.clamp(1, 4) as usize;
         let worker_ports = if mux == 1 {
@@ -285,6 +290,7 @@ impl UsqueManager {
             match opts.protocol {
                 ActiveProtocol::Http3 => {
                     // Use `l4-socks` (direct HTTP/3 CONNECT streams, skips gVisor user-space TCP/IP stack).
+                    // Auto PMTU discovery and default 30s keepalive stay enabled.
                     args.push("l4-socks".to_string());
                     args.push("-b".to_string());
                     args.push("127.0.0.1".to_string());
@@ -296,7 +302,8 @@ impl UsqueManager {
                     args.push("1.0.0.1".to_string());
                 }
                 ActiveProtocol::Http2 => {
-                    // `socks` subcommand carries `--http2`, `--always-reconnect`, and `-S`.
+                    // `socks` subcommand carries `--http2`, `--always-reconnect`, `-l` (local DNS),
+                    // and `-S`. Keep default MTU 1280 and default 30s keepalive.
                     args.push("socks".to_string());
                     args.push("-b".to_string());
                     args.push("127.0.0.1".to_string());
@@ -304,6 +311,7 @@ impl UsqueManager {
                     args.push(worker_port.to_string());
                     args.push("--http2".to_string());
                     args.push("--always-reconnect".to_string());
+                    args.push("-l".to_string());
                     args.push("-d".to_string());
                     args.push("1.1.1.1".to_string());
                     args.push("-d".to_string());
@@ -384,37 +392,34 @@ impl UsqueManager {
         self.job = None;
     }
 
-    /// Reads total `(read_bytes, write_bytes, other_bytes)` across active `usque.exe` processes
-    /// using Win32 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessIoCounters`.
+    /// Reads total `(read_bytes, write_bytes, other_bytes)` across active `usque.exe` processes.
+    /// Queries the owned `Child` handle directly first to avoid per-second `OpenProcess`/`CloseHandle`
+    /// churn, falling back to `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, ...)` if needed.
     /// On Windows 11, Go/QUIC Winsock (`AFD.SYS`) traffic accumulates heavily in `OtherTransferCount`.
-    /// Intended to run only while UI window is open (zero overhead in tray).
+    /// Intended to run only while a UI window is open (zero overhead in tray).
     pub fn sample_io_counters(&self) -> (u64, u64, u64) {
         let mut total_read = 0u64;
         let mut total_write = 0u64;
         let mut total_other = 0u64;
         for child in &self.children {
-            let pid = child.id();
-            // Safety: querying own child process PID with minimal query rights.
-            let opened = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-            let handle = if !opened.is_null() {
-                opened
-            } else {
-                child.as_raw_handle() as HANDLE
-            };
-
             // Safety: all-zeros is a valid initial representation for this POD Win32 struct.
             let mut counters: IO_COUNTERS = unsafe { std::mem::zeroed() };
-            // Safety: valid live process handle and writable stack IO_COUNTERS.
-            let ok = unsafe { GetProcessIoCounters(handle, &mut counters) };
+            let raw_handle = child.as_raw_handle() as HANDLE;
+            // Safety: valid live child process handle and writable stack IO_COUNTERS.
+            let mut ok = unsafe { GetProcessIoCounters(raw_handle, &mut counters) };
+            if ok == 0 {
+                let pid = child.id();
+                // Safety: querying own child process PID with minimal query rights.
+                let opened = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                if !opened.is_null() {
+                    ok = unsafe { GetProcessIoCounters(opened, &mut counters) };
+                    unsafe { CloseHandle(opened) };
+                }
+            }
             if ok != 0 {
                 total_read = total_read.saturating_add(counters.ReadTransferCount);
                 total_write = total_write.saturating_add(counters.WriteTransferCount);
                 total_other = total_other.saturating_add(counters.OtherTransferCount);
-            }
-
-            if !opened.is_null() {
-                // Safety: handle returned by OpenProcess above is owned by us.
-                unsafe { CloseHandle(opened) };
             }
         }
         (total_read, total_write, total_other)
@@ -427,6 +432,15 @@ impl Drop for UsqueManager {
     }
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    if needle.is_empty() || hb.len() < needle.len() {
+        return false;
+    }
+    hb.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 fn spawn_log_drainer<R: Read + Send + 'static>(
     pipe: R,
     logger: Logger,
@@ -436,18 +450,17 @@ fn spawn_log_drainer<R: Read + Send + 'static>(
     let _ = std::thread::Builder::new()
         .name(format!("log-{tag}"))
         .spawn(move || {
-            let reader = BufReader::new(pipe);
+            let reader = BufReader::with_capacity(4096, pipe);
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let lower = trimmed.to_ascii_lowercase();
                 if is_stderr
-                    && (lower.contains("warn")
-                        || lower.contains("err")
-                        || lower.contains("fail")
-                        || lower.contains("mtu"))
+                    && (contains_ascii_ci(trimmed, b"warn")
+                        || contains_ascii_ci(trimmed, b"err")
+                        || contains_ascii_ci(trimmed, b"fail")
+                        || contains_ascii_ci(trimmed, b"mtu"))
                 {
                     logger.warn(&format!("{tag}: {trimmed}"));
                 } else {
@@ -517,12 +530,91 @@ pub fn parse_endpoint(input: &str) -> Result<(IpAddr, Option<u16>), String> {
     Err("Endpoint must be IP or IP:Port".to_string())
 }
 
+const OFFICIAL_MASQUE_ENDPOINTS: &[Ipv4Addr] = &[
+    Ipv4Addr::new(162, 159, 198, 1),
+    Ipv4Addr::new(162, 159, 198, 2),
+];
+
+fn probe_endpoint_tcp_rtt(ip: Ipv4Addr) -> Option<u32> {
+    let addr = SocketAddr::from((ip, 443));
+    let start = Instant::now();
+    TcpStream::connect_timeout(&addr, Duration::from_millis(600)).ok()?;
+    Some(start.elapsed().as_millis().min(u32::MAX as u128) as u32)
+}
+
+/// Probes Cloudflare's official MASQUE IPv4 pair (`162.159.198.1` / `.2`) in parallel
+/// and returns the faster IP if it beats `current_ip` by at least 5 ms.
+fn select_fastest_official_endpoint(current_ip: &str) -> Option<(String, u32, u32)> {
+    let handles: Vec<_> = OFFICIAL_MASQUE_ENDPOINTS
+        .iter()
+        .map(|&ip| (ip, thread::spawn(move || probe_endpoint_tcp_rtt(ip))))
+        .collect();
+
+    let mut results = Vec::with_capacity(handles.len());
+    for (ip, h) in handles {
+        if let Ok(Some(rtt)) = h.join() {
+            results.push((ip.to_string(), rtt));
+        }
+    }
+    let current_rtt = results
+        .iter()
+        .find(|(ip, _)| ip == current_ip)
+        .map(|(_, rtt)| *rtt)?;
+    let (best_ip, best_rtt) = results.into_iter().min_by_key(|(_, rtt)| *rtt)?;
+    if best_ip != current_ip && best_rtt.saturating_add(5) <= current_rtt {
+        Some((best_ip, best_rtt, current_rtt))
+    } else {
+        None
+    }
+}
+
 fn prepare_effective_config(
     paths: &AppPaths,
     custom_endpoint: &str,
+    ipv6_enabled: bool,
+    logger: &Logger,
 ) -> Result<(PathBuf, Option<u16>), String> {
     let trimmed = custom_endpoint.trim();
     if trimmed.is_empty() {
+        if !ipv6_enabled {
+            if let Ok(raw) = fs::read_to_string(paths.config_json()) {
+                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let current = val
+                        .get("endpoint_v4")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if OFFICIAL_MASQUE_ENDPOINTS
+                        .iter()
+                        .any(|ip| ip.to_string() == current)
+                    {
+                        if let Some((best_ip, best_rtt, cur_rtt)) =
+                            select_fastest_official_endpoint(&current)
+                        {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    "endpoint_v4".to_string(),
+                                    serde_json::Value::String(best_ip.clone()),
+                                );
+                                obj.insert(
+                                    "endpoint_h2_v4".to_string(),
+                                    serde_json::Value::String(best_ip.clone()),
+                                );
+                            }
+                            let runtime_path = paths.runtime_config_json();
+                            if let Ok(json) = serde_json::to_string_pretty(&val) {
+                                if fs::write(&runtime_path, json).is_ok() {
+                                    logger.info(&format!(
+                                        "Endpoint auto-tuned: {current} ({cur_rtt}ms) -> {best_ip} ({best_rtt}ms)"
+                                    ));
+                                    return Ok((runtime_path, None));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return Ok((paths.config_json(), None));
     }
 

@@ -57,8 +57,7 @@ export component MiniPopup inherits Window {
 
             // 1. Top Status Row
             HorizontalLayout {
-                spacing: 8px;
-                alignment: space-between;
+                spacing: 10px;
 
                 HorizontalLayout {
                     spacing: 8px;
@@ -67,6 +66,7 @@ export component MiniPopup inherits Window {
                     Rectangle {
                         width: 20px;
                         height: 20px;
+                        horizontal-stretch: 0;
                         y: (parent.height - self.height) / 2;
                         border-radius: 10px;
                         background: root.status-kind == 1 ? Theme.green-soft
@@ -98,6 +98,7 @@ export component MiniPopup inherits Window {
 
                 Rectangle {
                     height: 22px;
+                    horizontal-stretch: 0;
                     y: (parent.height - self.height) / 2;
                     border-radius: 11px;
                     border-width: 1px;

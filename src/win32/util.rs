@@ -2,6 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 
 /// Encodes a Rust string slice into a null-terminated UTF-16 vector for Win32 `*W` APIs.
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -62,4 +63,12 @@ pub fn unix_now_secs() -> u64 {
 /// Quotes an executable path safely for Windows registry command lines.
 pub fn quote_exe_arg(exe: &std::path::Path, arg: &str) -> String {
     format!("\"{}\" {}", exe.display(), arg)
+}
+
+/// Hints Windows to trim idle working-set pages after Slint windows are dropped to tray.
+pub fn trim_process_working_set() {
+    // Safety: passing usize::MAX for min/max triggers EmptyWorkingSet behavior on own process.
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }

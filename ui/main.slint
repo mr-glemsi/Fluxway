@@ -561,8 +561,7 @@ export component MainWindow inherits Window {
                             spacing: 10px;
 
                             HorizontalLayout {
-                                spacing: 8px;
-                                alignment: space-between;
+                                spacing: 12px;
 
                                 HorizontalLayout {
                                     spacing: 10px;
@@ -571,6 +570,7 @@ export component MainWindow inherits Window {
                                     Rectangle {
                                         width: 20px;
                                         height: 20px;
+                                        horizontal-stretch: 0;
                                         y: (parent.height - self.height) / 2;
                                         border-radius: 10px;
                                         background: root.status-kind == 1 ? Theme.green-soft
@@ -609,6 +609,7 @@ export component MainWindow inherits Window {
 
                                 Rectangle {
                                     height: 22px;
+                                    horizontal-stretch: 0;
                                     y: (parent.height - self.height) / 2;
                                     border-radius: 11px;
                                     background: Theme.bg-control;

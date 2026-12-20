@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::win32::util::local_hms;
@@ -8,11 +9,16 @@ const MAX_LOG_LINES: usize = 200;
 #[derive(Clone, Default)]
 pub struct Logger {
     lines: Arc<Mutex<VecDeque<String>>>,
+    version: Arc<AtomicU64>,
 }
 
 impl Logger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
     }
 
     pub fn push(&self, level: &str, message: &str) {
@@ -23,6 +29,7 @@ impl Logger {
                 guard.pop_front();
             }
             guard.push_back(entry);
+            self.version.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -47,21 +54,53 @@ impl Logger {
     }
 }
 
+const SECRET_PATTERNS: &[&str] = &[
+    "\"private_key\"",
+    "\"access_token\"",
+    "\"license\"",
+    "\"jwt\"",
+    "\"token\"",
+];
+
 /// Redacts sensitive key/token/license values from log lines and diagnostic text.
 pub fn redact_secrets(input: &str) -> String {
-    let mut out = input.to_string();
-    for key in ["private_key", "access_token", "license", "jwt", "token"] {
-        out = redact_json_field(&out, key);
+    let has_json_secret = input.contains('"')
+        && SECRET_PATTERNS.iter().any(|pat| input.contains(pat));
+    let has_long_token = input.len() >= 36
+        && input
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .any(|tok| {
+                tok.len() >= 36
+                    && !tok.starts_with("http")
+                    && tok
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+            });
+
+    if !has_json_secret && !has_long_token {
+        return input.to_string();
     }
-    redact_long_tokens(&out)
+
+    let mut out = input.to_string();
+    if has_json_secret {
+        for pat in SECRET_PATTERNS {
+            if out.contains(pat) {
+                out = redact_json_field(&out, pat);
+            }
+        }
+    }
+    if has_long_token {
+        redact_long_tokens(&out)
+    } else {
+        out
+    }
 }
 
-fn redact_json_field(input: &str, key: &str) -> String {
-    let pattern = format!("\"{key}\"");
+fn redact_json_field(input: &str, pattern: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
 
-    while let Some(pos) = rest.find(&pattern) {
+    while let Some(pos) = rest.find(pattern) {
         result.push_str(&rest[..pos + pattern.len()]);
         rest = &rest[pos + pattern.len()..];
 

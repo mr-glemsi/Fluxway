@@ -9,6 +9,8 @@ pub fn network_runtime() -> &'static Runtime {
     RT.get_or_init(|| {
         Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(2)
+            .thread_stack_size(512 * 1024)
             .enable_io()
             .enable_time()
             .thread_name("fluxway-net")

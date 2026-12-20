@@ -17,6 +17,17 @@ pub struct TrafficEntry {
     pub timestamp: String,
     pub target: String,
     pub status: TrafficStatus,
+    pub is_video: bool,
+}
+
+fn contains_googlevideo(target: &str) -> bool {
+    const NEEDLE: &[u8] = b"googlevideo.com";
+    let hb = target.as_bytes();
+    if hb.len() < NEEDLE.len() {
+        return false;
+    }
+    hb.windows(NEEDLE.len())
+        .any(|w| w.eq_ignore_ascii_case(NEEDLE))
 }
 
 #[derive(Clone)]
@@ -25,6 +36,7 @@ pub struct TrafficLog {
     entries: Arc<Mutex<VecDeque<TrafficEntry>>>,
     down_bytes: Arc<AtomicU64>,
     up_bytes: Arc<AtomicU64>,
+    version: Arc<AtomicU64>,
 }
 
 impl Default for TrafficLog {
@@ -40,7 +52,12 @@ impl TrafficLog {
             entries: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_TRAFFIC_ENTRIES))),
             down_bytes: Arc::new(AtomicU64::new(0)),
             up_bytes: Arc::new(AtomicU64::new(0)),
+            version: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
     }
 
     pub fn add_down_bytes(&self, n: u64) {
@@ -75,22 +92,26 @@ impl TrafficLog {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
+        let is_video = contains_googlevideo(&target);
         let entry = TrafficEntry {
             timestamp: local_hms(),
             target,
             status,
+            is_video,
         };
         if let Ok(mut guard) = self.entries.lock() {
             guard.push_front(entry);
             if guard.len() > MAX_TRAFFIC_ENTRIES {
                 guard.truncate(MAX_TRAFFIC_ENTRIES);
             }
+            self.version.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn clear(&self) {
         if let Ok(mut guard) = self.entries.lock() {
             guard.clear();
+            self.version.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -99,11 +120,7 @@ impl TrafficLog {
             return Vec::new();
         };
         if video_only {
-            guard
-                .iter()
-                .filter(|e| e.target.to_ascii_lowercase().contains("googlevideo.com"))
-                .cloned()
-                .collect()
+            guard.iter().filter(|e| e.is_video).cloned().collect()
         } else {
             guard.iter().cloned().collect()
         }

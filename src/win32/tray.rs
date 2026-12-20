@@ -149,6 +149,10 @@ impl TrayIcon {
     }
 
     pub fn update(&mut self, color: TrayIconColor, tooltip: &str) {
+        let new_tooltip = format!("Fluxway — {tooltip}");
+        if self.color == color && self.tooltip == new_tooltip {
+            return;
+        }
         if self.color != color {
             let new_icon = create_status_icon(color);
             if !new_icon.is_null() {
@@ -159,7 +163,7 @@ impl TrayIcon {
             }
             self.color = color;
         }
-        self.tooltip = format!("Fluxway — {tooltip}");
+        self.tooltip = new_tooltip;
         let nid = self.build_nid();
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }

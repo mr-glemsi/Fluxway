@@ -19,15 +19,31 @@ use crate::win32::popup::{
     bring_window_to_front_by_title, compute_mini_popup_rect, configure_mini_popup_window,
     current_popup_generation, record_popup_closed, unsubclass_mini_popup,
 };
-use crate::win32::util::{local_filename_stamp, unix_now_secs};
+use crate::win32::util::{local_filename_stamp, trim_process_working_set, unix_now_secs};
 
 slint::include_modules!();
 
 const MAIN_WINDOW_TITLE: &str = "Fluxway";
 const MINI_POPUP_TITLE: &str = "FluxwayMiniPopup";
 
+#[derive(Default)]
+struct UiSyncCache {
+    app_version_set: bool,
+    lang: String,
+    log_ver: u64,
+    log_initialized: bool,
+    traffic_ver: u64,
+    traffic_initialized: bool,
+    traffic_video_only: bool,
+    custom_domains: Vec<String>,
+    domains_initialized: bool,
+    last_speed_text: String,
+    last_lat_text: String,
+}
+
 struct ActiveWindow {
     window: MainWindow,
+    cache: UiSyncCache,
     // Dropped automatically along with MainWindow so 0 timers run while in system tray.
     _telemetry_timer: Timer,
     toast_timer: Timer,
@@ -45,6 +61,14 @@ thread_local! {
     static ACTIVE_POPUP: RefCell<Option<ActivePopup>> = const { RefCell::new(None) };
 }
 
+fn trim_if_all_windows_closed() {
+    let none_open = ACTIVE_WINDOW.with(|w| w.borrow().is_none())
+        && ACTIVE_POPUP.with(|p| p.borrow().is_none());
+    if none_open {
+        trim_process_working_set();
+    }
+}
+
 /// Drops the Slint `MiniPopup`, hides the native window (preventing winit ghost windows),
 /// restores its Win32 WNDPROC, and stops its timers.
 pub fn drop_mini_popup() {
@@ -52,15 +76,18 @@ pub fn drop_mini_popup() {
     if let Some(active) = old {
         unsubclass_mini_popup(active.hwnd);
         let _ = active.popup.hide();
-        // `active` (`popup`, `_telemetry_timer`, `_setup_timer`) drops here immediately.
+        drop(active);
+        trim_if_all_windows_closed();
     }
 }
 
-/// Drops the Slint `MainWindow` and its timers completely from memory (back to ~2-4 MB RAM in tray).
+/// Drops the Slint `MainWindow` and its timers completely from memory (back to idle tray footprint).
 pub fn drop_window() {
     let old = ACTIVE_WINDOW.with(|slot| slot.borrow_mut().take());
     if let Some(active) = old {
         let _ = active.window.hide();
+        drop(active);
+        trim_if_all_windows_closed();
     }
 }
 
@@ -170,8 +197,7 @@ pub fn toggle_mini_popup(
     let t_ctrl = Arc::clone(&controller);
     timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
         let _ = t_ctrl.sample_telemetry_if_window_open();
-        let c = Arc::clone(&t_ctrl);
-        let _ = slint::invoke_from_event_loop(move || sync_open_popup(&c));
+        sync_open_popup(&t_ctrl);
     });
 
     ACTIVE_POPUP.with(|slot| {
@@ -227,11 +253,7 @@ pub fn open_or_focus_window(controller: Arc<Controller>, updater: Arc<Updater>) 
     let t_upd = Arc::clone(&updater);
     timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
         let _ = t_ctrl.sample_telemetry_if_window_open();
-        let c = Arc::clone(&t_ctrl);
-        let u = Arc::clone(&t_upd);
-        let _ = slint::invoke_from_event_loop(move || {
-            sync_open_window(&c, &u);
-        });
+        sync_open_window(&t_ctrl, &t_upd);
     });
 
     let toast_timer = Timer::default();
@@ -245,6 +267,7 @@ pub fn open_or_focus_window(controller: Arc<Controller>, updater: Arc<Updater>) 
     ACTIVE_WINDOW.with(|slot| {
         *slot.borrow_mut() = Some(ActiveWindow {
             window,
+            cache: UiSyncCache::default(),
             _telemetry_timer: timer,
             toast_timer,
         });
@@ -642,76 +665,83 @@ fn bind_callbacks(window: &MainWindow, controller: &Arc<Controller>, updater: &A
 pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
     sync_open_popup(controller);
     ACTIVE_WINDOW.with(|slot| {
-        let borrow = slot.borrow();
-        let Some(active) = borrow.as_ref() else {
+        let mut borrow = slot.borrow_mut();
+        let Some(active) = borrow.as_mut() else {
             return;
         };
         let w = &active.window;
+        let cache = &mut active.cache;
         let settings = controller.settings();
         let snap = controller.snapshot();
         let upd = updater.snapshot();
         let s = strings_for(&settings.language);
 
-        // Localized labels
-        w.set_t_update_yes(s.update_yes.into());
-        w.set_t_update_later(s.update_later.into());
-        w.set_t_update_install(s.update_install.into());
-        w.set_t_tab_main(s.tab_main.into());
-        w.set_t_tab_traffic(s.tab_traffic.into());
-        w.set_t_tab_settings(s.tab_settings.into());
-        w.set_t_tab_advanced(s.tab_advanced.into());
-        w.set_t_traffic_video_only(s.traffic_video_only.into());
-        w.set_t_traffic_logging(s.traffic_logging.into());
-        w.set_t_traffic_clear(s.traffic_clear.into());
-        w.set_t_traffic_paused_hint(s.traffic_paused_hint.into());
-        w.set_t_traffic_list_head(s.traffic_list_head.into());
-        w.set_t_traffic_tunnel(s.traffic_badge_tunnel.into());
-        w.set_t_traffic_error(s.traffic_badge_error.into());
-        w.set_t_traffic_copy_hint(s.traffic_copy_hint.into());
-        w.set_t_traffic_copy_all(s.traffic_copy_all.into());
-        w.set_t_traffic_export_txt(s.traffic_export_txt.into());
-        w.set_t_conflict_warning(s.proxy_conflict_warning.into());
-        w.set_t_copy(s.copy.into());
-        w.set_t_bench_title(s.bench_title.into());
-        w.set_t_bench_btn(s.bench_run.into());
-        w.set_t_bench_direct(s.bench_direct.into());
-        w.set_t_bench_tunnel(s.bench_tunnel.into());
-        w.set_t_routing_mode(s.routing_mode.into());
-        w.set_t_routing_auto(s.routing_auto.into());
-        w.set_t_routing_manual(s.routing_manual.into());
-        w.set_t_protocol(s.protocol.into());
-        w.set_t_multiplex(s.multiplex.into());
-        w.set_t_multiplex_hint(s.multiplex_hint.into());
-        w.set_t_win_start(s.start_with_windows.into());
-        w.set_t_auto_connect(s.auto_connect.into());
-        w.set_t_start_minimized(s.start_minimized.into());
-        w.set_t_language(s.language.into());
-        w.set_t_check_updates(s.check_updates.into());
+        // Localized labels (only push when language changes)
+        if cache.lang != settings.language {
+            cache.lang = settings.language.clone();
+            w.set_t_update_yes(s.update_yes.into());
+            w.set_t_update_later(s.update_later.into());
+            w.set_t_update_install(s.update_install.into());
+            w.set_t_tab_main(s.tab_main.into());
+            w.set_t_tab_traffic(s.tab_traffic.into());
+            w.set_t_tab_settings(s.tab_settings.into());
+            w.set_t_tab_advanced(s.tab_advanced.into());
+            w.set_t_traffic_video_only(s.traffic_video_only.into());
+            w.set_t_traffic_logging(s.traffic_logging.into());
+            w.set_t_traffic_clear(s.traffic_clear.into());
+            w.set_t_traffic_paused_hint(s.traffic_paused_hint.into());
+            w.set_t_traffic_list_head(s.traffic_list_head.into());
+            w.set_t_traffic_tunnel(s.traffic_badge_tunnel.into());
+            w.set_t_traffic_error(s.traffic_badge_error.into());
+            w.set_t_traffic_copy_hint(s.traffic_copy_hint.into());
+            w.set_t_traffic_copy_all(s.traffic_copy_all.into());
+            w.set_t_traffic_export_txt(s.traffic_export_txt.into());
+            w.set_t_conflict_warning(s.proxy_conflict_warning.into());
+            w.set_t_copy(s.copy.into());
+            w.set_t_bench_title(s.bench_title.into());
+            w.set_t_bench_btn(s.bench_run.into());
+            w.set_t_bench_direct(s.bench_direct.into());
+            w.set_t_bench_tunnel(s.bench_tunnel.into());
+            w.set_t_routing_mode(s.routing_mode.into());
+            w.set_t_routing_auto(s.routing_auto.into());
+            w.set_t_routing_manual(s.routing_manual.into());
+            w.set_t_protocol(s.protocol.into());
+            w.set_t_multiplex(s.multiplex.into());
+            w.set_t_multiplex_hint(s.multiplex_hint.into());
+            w.set_t_win_start(s.start_with_windows.into());
+            w.set_t_auto_connect(s.auto_connect.into());
+            w.set_t_start_minimized(s.start_minimized.into());
+            w.set_t_language(s.language.into());
+            w.set_t_check_updates(s.check_updates.into());
+            w.set_t_update_usque(s.update_usque_btn.into());
+            w.set_t_adv_gate_title(s.adv_gate_title.into());
+            w.set_t_adv_gate_desc(s.adv_gate_desc.into());
+            w.set_t_adv_gate_open(s.adv_gate_open.into());
+            w.set_t_custom_domains(s.custom_domains.into());
+            w.set_t_add(s.add.into());
+            w.set_t_domain_placeholder(s.domain_placeholder.into());
+            w.set_t_ipv6_hint(s.ipv6_hint.into());
+            w.set_t_custom_endpoint(s.custom_endpoint.into());
+            w.set_t_endpoint_placeholder(s.endpoint_placeholder.into());
+            w.set_t_save(s.save.into());
+            w.set_t_warp_identity(s.warp_identity.into());
+            w.set_t_warp_cooldown(s.warp_cooldown_hint.into());
+            w.set_t_new_warp_id(s.new_warp_id.into());
+            w.set_t_mini_log(s.mini_log.into());
+            w.set_t_copy_diag(s.copy_diag.into());
+            w.set_t_diag_mask(s.diag_mask_hint.into());
+        }
         w.set_t_check_btn(if matches!(upd.stage, UpdateStage::Checking) {
             s.checking_btn.into()
         } else {
             s.check_btn.into()
         });
-        w.set_t_update_usque(s.update_usque_btn.into());
-        w.set_t_adv_gate_title(s.adv_gate_title.into());
-        w.set_t_adv_gate_desc(s.adv_gate_desc.into());
-        w.set_t_adv_gate_open(s.adv_gate_open.into());
-        w.set_t_custom_domains(s.custom_domains.into());
-        w.set_t_add(s.add.into());
-        w.set_t_domain_placeholder(s.domain_placeholder.into());
-        w.set_t_ipv6_hint(s.ipv6_hint.into());
-        w.set_t_custom_endpoint(s.custom_endpoint.into());
-        w.set_t_endpoint_placeholder(s.endpoint_placeholder.into());
-        w.set_t_save(s.save.into());
-        w.set_t_warp_identity(s.warp_identity.into());
-        w.set_t_warp_cooldown(s.warp_cooldown_hint.into());
-        w.set_t_new_warp_id(s.new_warp_id.into());
-        w.set_t_mini_log(s.mini_log.into());
-        w.set_t_copy_diag(s.copy_diag.into());
-        w.set_t_diag_mask(s.diag_mask_hint.into());
 
         // Versions & Update Banner
-        w.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
+        if !cache.app_version_set {
+            w.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
+            cache.app_version_set = true;
+        }
         w.set_usque_version(snap.usque_version.clone().into());
         w.set_update_checking(matches!(upd.stage, UpdateStage::Checking));
         w.set_usque_update_available(upd.usque_update_available);
@@ -878,15 +908,22 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
         w.set_pac_url(snap.pac_url.into());
         w.set_socks_addr(format!("127.0.0.1:{}", snap.socks_port).into());
 
-        // Telemetry (dynamic KB/s under 1 MB/s, MB/s at or above 1 MB/s)
+        // Telemetry (dynamic KB/s under 1 MB/s, MB/s at or above 1 MB/s; dirty-checked)
         let lat_str = match snap.telemetry.latency_ms {
             Some(ms) => format!("{ms} ms"),
             None => "-- ms".to_string(),
         };
+        if cache.last_lat_text != lat_str {
+            w.set_latency_text(lat_str.as_str().into());
+            cache.last_lat_text = lat_str;
+        }
         let down_str = format_rate(snap.telemetry.down_bytes_per_sec);
         let up_str = format_rate(snap.telemetry.up_bytes_per_sec);
-        w.set_latency_text(lat_str.into());
-        w.set_speed_text(format!("↓ {down_str}  ↑ {up_str}").into());
+        let speed_str = format!("↓ {down_str}  ↑ {up_str}");
+        if cache.last_speed_text != speed_str {
+            w.set_speed_text(speed_str.as_str().into());
+            cache.last_speed_text = speed_str;
+        }
 
         // YouTube Test
         let test_running = controller.is_test_running();
@@ -943,21 +980,30 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
         w.set_start_minimized(settings.start_minimized);
         w.set_active_lang(settings.language.clone().into());
 
-        // Advanced
+        // Advanced (dirty-checked models & log text)
         w.set_advanced_unlocked(settings.advanced_unlocked);
-        let domain_vec: Vec<SharedString> = settings
-            .custom_domains
-            .iter()
-            .map(|d| SharedString::from(d.as_str()))
-            .collect();
-        w.set_custom_domains(ModelRc::from(Rc::new(VecModel::from(domain_vec))));
+        if !cache.domains_initialized || cache.custom_domains != settings.custom_domains {
+            let domain_vec: Vec<SharedString> = settings
+                .custom_domains
+                .iter()
+                .map(|d| SharedString::from(d.as_str()))
+                .collect();
+            w.set_custom_domains(ModelRc::from(Rc::new(VecModel::from(domain_vec))));
+            cache.custom_domains = settings.custom_domains.clone();
+            cache.domains_initialized = true;
+        }
         w.set_ipv6_enabled(settings.ipv6_enabled);
         if w.get_custom_endpoint().is_empty() && !settings.custom_endpoint.is_empty() {
             w.set_custom_endpoint(settings.custom_endpoint.into());
         }
-        w.set_mini_log_text(controller.logger().last_lines(40).join("\n").into());
+        let log_ver = controller.logger().version();
+        if !cache.log_initialized || cache.log_ver != log_ver {
+            w.set_mini_log_text(controller.logger().last_lines(40).join("\n").into());
+            cache.log_ver = log_ver;
+            cache.log_initialized = true;
+        }
 
-        // Live Traffic Log
+        // Live Traffic Log (dirty-checked VecModel rebuild)
         let video_only = w.get_traffic_video_only();
         let traffic_enabled = controller.traffic_log().is_enabled();
         w.set_traffic_logging_enabled(traffic_enabled);
@@ -966,21 +1012,27 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
         } else {
             s.traffic_empty.into()
         });
-        let entries = controller.traffic_log().snapshot(video_only);
-        w.set_traffic_count_text(format!("{} / {}", entries.len(), MAX_TRAFFIC_ENTRIES).into());
-        let rows: Vec<TrafficRow> = entries
-            .into_iter()
-            .map(|e| {
-                let is_video = e.target.to_ascii_lowercase().contains("googlevideo.com");
-                TrafficRow {
+        let traffic_ver = controller.traffic_log().version();
+        if !cache.traffic_initialized
+            || cache.traffic_ver != traffic_ver
+            || cache.traffic_video_only != video_only
+        {
+            let entries = controller.traffic_log().snapshot(video_only);
+            w.set_traffic_count_text(format!("{} / {}", entries.len(), MAX_TRAFFIC_ENTRIES).into());
+            let rows: Vec<TrafficRow> = entries
+                .into_iter()
+                .map(|e| TrafficRow {
                     timestamp: e.timestamp.into(),
                     target: e.target.into(),
                     is_error: e.status == TrafficStatus::Error,
-                    is_video,
-                }
-            })
-            .collect();
-        w.set_traffic_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+                    is_video: e.is_video,
+                })
+                .collect();
+            w.set_traffic_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+            cache.traffic_ver = traffic_ver;
+            cache.traffic_video_only = video_only;
+            cache.traffic_initialized = true;
+        }
     });
 }
 

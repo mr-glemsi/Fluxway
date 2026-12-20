@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use crate::network::runtime::network_runtime;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const RELAY_BUF_SIZE: usize = 128 * 1024;
+const RELAY_BUF_SIZE: usize = 256 * 1024;
 
 /// High-throughput async Tokio round-robin forwarder used when `multiplex > 1`
 /// to distribute SOCKS5 connections across 2–4 `usque.exe` workers with 128 KB buffers.

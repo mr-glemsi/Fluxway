@@ -54,9 +54,26 @@ pub fn generate_pac_script(socks_port: u16, custom_domains: &[String]) -> String
     )
 }
 
+const NOT_FOUND_RESP: &[u8] =
+    b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+
+fn build_pac_http_response(socks_port: u16, custom_domains: &[String]) -> Arc<Vec<u8>> {
+    let body = generate_pac_script(socks_port, custom_domains);
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/x-ns-proxy-autoconfig\r\n\
+         Cache-Control: no-store, no-cache\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    Arc::new(resp.into_bytes())
+}
+
 pub struct PacServer {
     port: u16,
-    script: Arc<RwLock<String>>,
+    response: Arc<RwLock<Arc<Vec<u8>>>>,
     stop_flag: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -77,9 +94,12 @@ impl PacServer {
             }
         };
 
-        let script = Arc::new(RwLock::new(generate_pac_script(socks_port, custom_domains)));
+        let response = Arc::new(RwLock::new(build_pac_http_response(
+            socks_port,
+            custom_domains,
+        )));
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let script_bg = Arc::clone(&script);
+        let resp_bg = Arc::clone(&response);
         let stop_bg = Arc::clone(&stop_flag);
 
         let thread = thread::Builder::new()
@@ -95,14 +115,14 @@ impl PacServer {
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
-                    handle_client(stream, &script_bg);
+                    handle_client(stream, &resp_bg);
                 }
             })
             .map_err(|e| format!("Failed to spawn PAC server thread: {e}"))?;
 
         Ok(Self {
             port,
-            script,
+            response,
             stop_flag,
             thread: Some(thread),
         })
@@ -117,9 +137,9 @@ impl PacServer {
     }
 
     pub fn update_config(&self, socks_port: u16, custom_domains: &[String]) {
-        let new_script = generate_pac_script(socks_port, custom_domains);
-        if let Ok(mut guard) = self.script.write() {
-            *guard = new_script;
+        let new_resp = build_pac_http_response(socks_port, custom_domains);
+        if let Ok(mut guard) = self.response.write() {
+            *guard = new_resp;
         }
     }
 
@@ -142,48 +162,37 @@ impl Drop for PacServer {
     }
 }
 
-fn handle_client(mut stream: TcpStream, script: &Arc<RwLock<String>>) {
+fn handle_client(mut stream: TcpStream, response: &Arc<RwLock<Arc<Vec<u8>>>>) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
 
-    let mut req_buf = [0u8; 1024];
+    let mut req_buf = [0u8; 512];
     let n = match stream.read(&mut req_buf) {
         Ok(n) if n > 0 => n,
         _ => return,
     };
-    let req_line = String::from_utf8_lossy(&req_buf[..n]);
-    let first_line = req_line.lines().next().unwrap_or("");
+    let line_end = req_buf[..n]
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(n);
+    let first_line = &req_buf[..line_end];
     let path = first_line
-        .split_whitespace()
+        .split(|&b| b == b' ' || b == b'\t')
+        .filter(|s| !s.is_empty())
         .nth(1)
-        .unwrap_or("/")
-        .split('?')
-        .next()
-        .unwrap_or("/");
+        .unwrap_or(b"/");
+    let path = path.split(|&b| b == b'?').next().unwrap_or(b"/");
 
-    if path.eq_ignore_ascii_case("/proxy.pac") {
-        let body = script.read().map(|g| g.clone()).unwrap_or_default();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\n\
-             Content-Type: application/x-ns-proxy-autoconfig\r\n\
-             Cache-Control: no-store, no-cache\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(resp.as_bytes());
+    if path.eq_ignore_ascii_case(b"/proxy.pac") {
+        let cached = response.read().ok().map(|g| Arc::clone(&*g));
+        if let Some(bytes) = cached {
+            let _ = stream.write_all(&bytes);
+        } else {
+            let _ = stream.write_all(NOT_FOUND_RESP);
+        }
     } else {
-        let body = "Not Found";
-        let resp = format!(
-            "HTTP/1.1 404 Not Found\r\n\
-             Content-Type: text/plain\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.write_all(NOT_FOUND_RESP);
     }
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Both);
