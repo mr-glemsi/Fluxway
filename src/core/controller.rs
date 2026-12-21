@@ -12,7 +12,7 @@ use crate::core::settings::{
     ActiveProtocol, ProtocolMode, RoutingMode, Settings, IDENTITY_REGEN_COOLDOWN_SECS,
 };
 use crate::core::state::{AppSnapshot, TelemetrySnapshot, TrayIconColor, TunnelStatus};
-use crate::core::usque::{UsqueManager, UsqueStartOptions};
+use crate::core::masque::{MasqueManager, MasqueStartOptions};
 use crate::network::connectivity::{is_network_ready, probe_socks5_health, wait_for_network};
 use crate::network::pac_server::PacServer;
 use crate::network::ports::allocate_port;
@@ -32,7 +32,7 @@ pub type StateListener = Arc<dyn Fn(TrayIconColor, String) + Send + Sync>;
 struct Inner {
     settings: Settings,
     status: TunnelStatus,
-    usque: UsqueManager,
+    masque: MasqueManager,
     socks_router: Option<SocksRouter>,
     pac_server: Option<PacServer>,
     socks_port: u16,
@@ -47,7 +47,7 @@ struct Inner {
     pause_generation: u64,
     connect_generation: u64,
     test_running: bool,
-    usque_version: String,
+    masque_version: String,
     manual_proxy_conflict: bool,
     last_proxy_check: Instant,
 }
@@ -56,6 +56,8 @@ pub struct Controller {
     paths: AppPaths,
     logger: Logger,
     inner: Mutex<Inner>,
+    // Acquire before inner when both locks are needed. Never hold across a tunnel handshake.
+    pac_update: Mutex<()>,
     wake_cv: Condvar,
     shutdown_flag: AtomicBool,
     cancel_connect: AtomicBool,
@@ -64,41 +66,54 @@ pub struct Controller {
     listeners: Mutex<Vec<StateListener>>,
 }
 
-impl Controller {
-    pub fn new(paths: AppPaths, settings: Settings, logger: Logger) -> Arc<Self> {
+impl Inner {
+    fn new(settings: Settings, initial_proxy_conflict: bool) -> Self {
         let initial_socks = settings.preferred_socks_port;
         let initial_pac = settings.preferred_pac_port;
+        Self {
+            settings,
+            status: TunnelStatus::Disconnected,
+            masque: MasqueManager::new(),
+            socks_router: None,
+            pac_server: None,
+            socks_port: initial_socks,
+            pac_port: initial_pac,
+            telemetry: TelemetrySnapshot::default(),
+            last_io: None,
+            last_test: None,
+            should_stay_connected: false,
+            consecutive_failures: 0,
+            fallback_active: false,
+            active_protocol: ActiveProtocol::Http3,
+            pause_generation: 0,
+            connect_generation: 0,
+            test_running: false,
+            masque_version: fluxway_masque::VERSION.into(),
+            manual_proxy_conflict: initial_proxy_conflict,
+            last_proxy_check: Instant::now(),
+        }
+    }
+
+    fn record_benchmark(&mut self, generation: u64, result: TunnelTestResult) {
+        // The status pill measures SOCKS CONNECT. HTTP TTFB belongs to the
+        // benchmark panel, and a reconnect invalidates the old measurement.
+        if generation == self.connect_generation {
+            self.last_test = Some(result);
+        }
+    }
+}
+
+impl Controller {
+    pub fn new(paths: AppPaths, settings: Settings, logger: Logger) -> Arc<Self> {
         let initial_traffic_enabled = settings.traffic_logging_enabled;
-        let initial_usque_ver =
-            UsqueManager::installed_version(&paths).unwrap_or_else(|| "missing".to_string());
         let initial_proxy_conflict = is_manual_proxy_enabled();
         let traffic_log = TrafficLog::new();
         traffic_log.set_enabled(initial_traffic_enabled);
         let ctrl = Arc::new(Self {
             paths,
             logger,
-            inner: Mutex::new(Inner {
-                settings,
-                status: TunnelStatus::Disconnected,
-                usque: UsqueManager::new(),
-                socks_router: None,
-                pac_server: None,
-                socks_port: initial_socks,
-                pac_port: initial_pac,
-                telemetry: TelemetrySnapshot::default(),
-                last_io: None,
-                last_test: None,
-                should_stay_connected: false,
-                consecutive_failures: 0,
-                fallback_active: false,
-                active_protocol: ActiveProtocol::Http3,
-                pause_generation: 0,
-                connect_generation: 0,
-                test_running: false,
-                usque_version: initial_usque_ver,
-                manual_proxy_conflict: initial_proxy_conflict,
-                last_proxy_check: Instant::now(),
-            }),
+            inner: Mutex::new(Inner::new(settings, initial_proxy_conflict)),
+            pac_update: Mutex::new(()),
             wake_cv: Condvar::new(),
             shutdown_flag: AtomicBool::new(false),
             cancel_connect: AtomicBool::new(false),
@@ -128,7 +143,7 @@ impl Controller {
     }
 
     /// Switches between Sniffer Mode (Tokio 128 KB SocksRouter) and Direct Bypass Mode
-    /// (`usque.exe` directly on external `socks_port`, zero proxy hop).
+    /// (the embedded engine directly on external `socks_port`, zero proxy hop).
     pub fn set_traffic_logging_enabled(&self, enabled: bool) {
         let was_enabled = self.traffic_log.is_enabled();
         self.traffic_log.set_enabled(enabled);
@@ -154,12 +169,12 @@ impl Controller {
             let mode_label = if enabled {
                 "Sniffer (128KB async SOCKS5)"
             } else {
-                "Direct Bypass (pure usque)"
+                "Direct Bypass (MASQUE)"
             };
             self.logger
                 .info(&format!("Traffic log toggled -> switching to {mode_label}"));
             if let Ok(mut g) = self.inner.lock() {
-                g.usque.stop();
+                g.masque.stop();
                 if let Some(mut router) = g.socks_router.take() {
                     router.stop();
                 }
@@ -170,6 +185,7 @@ impl Controller {
                 self.set_status(TunnelStatus::Error(e));
                 return;
             }
+            self.report_connected();
         }
         self.notify_listener();
     }
@@ -185,38 +201,49 @@ impl Controller {
             .unwrap_or_default()
     }
 
-    pub fn refresh_usque_version_cache(&self) {
-        let ver = UsqueManager::installed_version(&self.paths)
-            .unwrap_or_else(|| "missing".to_string());
-        if let Ok(mut g) = self.inner.lock() {
-            g.usque_version = ver;
-        }
-    }
-
     pub fn snapshot(&self) -> AppSnapshot {
-        let (status, socks_port, pac_port, telemetry, last_test, usque_version, mut manual_proxy_conflict, needs_proxy_refresh) =
-            match self.inner.lock() {
-                Ok(g) => (
-                    g.status.clone(),
-                    g.socks_port,
-                    g.pac_port,
-                    g.telemetry,
-                    g.last_test.clone(),
-                    g.usque_version.clone(),
-                    g.manual_proxy_conflict,
-                    g.last_proxy_check.elapsed() >= PROXY_CHECK_INTERVAL,
-                ),
-                Err(_) => (
-                    TunnelStatus::Error("state poisoned".to_string()),
-                    0,
-                    0,
-                    TelemetrySnapshot::default(),
-                    None,
-                    "missing".to_string(),
-                    false,
-                    false,
-                ),
-            };
+        let (
+            status,
+            socks_port,
+            pac_port,
+            telemetry,
+            last_test,
+            masque_version,
+            mut manual_proxy_conflict,
+            needs_proxy_refresh,
+        ) = match self.inner.lock() {
+            Ok(g) => (
+                if g.status.is_connected() {
+                    match g.masque.protocol() {
+                        Some(protocol) => TunnelStatus::Connected {
+                            protocol,
+                            fallback: protocol == ActiveProtocol::Http2
+                                && g.settings.protocol_mode == ProtocolMode::Auto,
+                        },
+                        None => TunnelStatus::Reconnecting { attempt: 1 },
+                    }
+                } else {
+                    g.status.clone()
+                },
+                g.socks_port,
+                g.pac_port,
+                g.telemetry,
+                g.last_test.clone(),
+                g.masque_version.clone(),
+                g.manual_proxy_conflict,
+                g.last_proxy_check.elapsed() >= PROXY_CHECK_INTERVAL,
+            ),
+            Err(_) => (
+                TunnelStatus::Error("state poisoned".to_string()),
+                0,
+                0,
+                TelemetrySnapshot::default(),
+                None,
+                "missing".to_string(),
+                false,
+                false,
+            ),
+        };
 
         if needs_proxy_refresh {
             manual_proxy_conflict = is_manual_proxy_enabled();
@@ -235,17 +262,13 @@ impl Controller {
             pac_url,
             manual_proxy_conflict,
             telemetry,
-            usque_version,
+            masque_version,
             last_test,
         }
     }
 
     pub fn notify_listener(&self) {
-        let listeners = self
-            .listeners
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let listeners = self.listeners.lock().map(|g| g.clone()).unwrap_or_default();
         if listeners.is_empty() {
             return;
         }
@@ -284,11 +307,16 @@ impl Controller {
         self.wake_cv.notify_all();
 
         let ctrl = Arc::clone(self);
-        let _ = thread::Builder::new()
+        if let Err(error) = thread::Builder::new()
             .name("fluxway-connect".to_string())
             .spawn(move || {
                 ctrl.connect_worker(gen, wait_for_smart_boot);
-            });
+            })
+        {
+            if !self.is_connect_cancelled(gen) {
+                self.set_status(TunnelStatus::Error(format!("Cannot start tunnel worker: {error}")));
+            }
+        }
     }
 
     fn is_connect_cancelled(&self, gen: u64) -> bool {
@@ -313,25 +341,9 @@ impl Controller {
             }
         }
 
-        if !self.paths.usque_exe().exists() {
-            self.set_status(TunnelStatus::DownloadingEngine { progress: 0.0 });
-            let res = UsqueManager::ensure_installed(&self.paths, &self.logger, |p| {
-                self.set_status(TunnelStatus::DownloadingEngine { progress: p });
-            });
-            if let Err(e) = res {
-                self.logger.error(&format!("usque auto-install failed: {e}"));
-                self.set_status(TunnelStatus::Error(e));
-                return;
-            }
-            self.refresh_usque_version_cache();
-            if self.is_connect_cancelled(gen) {
-                return;
-            }
-        }
-
         if !self.paths.config_json().exists() {
             self.set_status(TunnelStatus::RegisteringWarp);
-            if let Err(e) = UsqueManager::register_warp_identity(&self.paths, &self.logger, false) {
+            if let Err(e) = MasqueManager::register_warp_identity(&self.paths, &self.logger, false) {
                 self.logger.error(&format!("WARP registration failed: {e}"));
                 self.set_status(TunnelStatus::Error(e));
                 return;
@@ -349,70 +361,70 @@ impl Controller {
 
         self.set_status(TunnelStatus::Connecting);
         if let Err(e) = self.start_pipeline(initial_proto, false, &settings) {
+            if self.is_connect_cancelled(gen) {
+                return;
+            }
             self.logger.error(&format!("Connect failed: {e}"));
             self.set_status(TunnelStatus::Error(e));
             return;
         }
 
         if self.is_connect_cancelled(gen) {
-            self.stop_pipeline();
+            self.stop_pipeline_if_current(Some(gen));
             return;
-        }
-
-        // Probe the internal usque SOCKS5 port briefly so initial RTT displays immediately.
-        let internal_port = self.internal_socks_port.load(Ordering::Acquire);
-        if internal_port > 0 {
-            let mut initial_rtt = None;
-            for _ in 0..12 {
-                if self.is_connect_cancelled(gen) {
-                    self.stop_pipeline();
-                    return;
-                }
-                if let Ok(rtt) = probe_socks5_health(internal_port, Duration::from_secs(2)) {
-                    initial_rtt = Some(rtt);
-                    break;
-                }
-                thread::sleep(Duration::from_millis(350));
-            }
-            // First probe absorbs the cold QUIC/TLS handshake; always run one warm follow-up for real RTT.
-            if initial_rtt.is_some() && !self.is_connect_cancelled(gen) {
-                if let Ok(warm_rtt) = probe_socks5_health(internal_port, Duration::from_secs(2)) {
-                    initial_rtt = Some(warm_rtt);
-                }
-            }
-            if let Ok(mut g) = self.inner.lock() {
-                g.telemetry.latency_ms = initial_rtt;
-            }
         }
 
         self.logger.info(&format!(
             "Tunnel active ({}, routing={:?})",
-            initial_proto.short_label(),
+            self.inner
+                .lock()
+                .map(|g| g.active_protocol.short_label())
+                .unwrap_or("unknown"),
             settings.routing_mode
         ));
-        self.set_status(TunnelStatus::Connected {
-            protocol: initial_proto,
-            fallback: false,
-        });
+        self.report_connected();
         self.wake_cv.notify_all();
     }
 
+    fn report_connected(&self) {
+        let (protocol, fallback) = {
+            let Ok(g) = self.inner.lock() else { return };
+            (g.active_protocol, g.fallback_active)
+        };
+        self.set_status(TunnelStatus::Connected { protocol, fallback });
+    }
     fn start_pipeline(
         &self,
         protocol: ActiveProtocol,
         fallback: bool,
         settings: &Settings,
     ) -> Result<(), String> {
-        let logging_enabled = self.traffic_log.is_enabled();
-
-        let mut g = self
+        let g = self
             .inner
             .lock()
             .map_err(|_| "Controller state poisoned".to_string())?;
+        let generation = g.connect_generation;
+        let result = self.try_start_pipeline(g, protocol, fallback, settings);
+        if result.is_err() {
+            // A failed PAC bind or registry write must not leave the tunnel running.
+            // A newer connect request owns its own listeners.
+            self.stop_pipeline_if_current(Some(generation));
+        }
+        result
+    }
 
-        // Direct Bypass mode: when Traffic Log is OFF, bind `usque.exe` directly on
+    fn try_start_pipeline(
+        &self,
+        mut g: std::sync::MutexGuard<'_, Inner>,
+        protocol: ActiveProtocol,
+        fallback: bool,
+        settings: &Settings,
+    ) -> Result<(), String> {
+        let logging_enabled = self.traffic_log.is_enabled();
+        g.masque.stop();
+        // In Direct Bypass mode the embedded listener owns the
         // external `socks_port` with zero Rust proxy hop in between.
-        let (socks_port, usque_port) = if logging_enabled {
+        let (socks_port, masque_port) = if logging_enabled {
             let internal_port = allocate_port(0)?;
             let public_port = match g.socks_router.as_ref() {
                 Some(router) => router.public_port(),
@@ -436,18 +448,79 @@ impl Controller {
             (direct_port, direct_port)
         };
 
-        g.usque.start(UsqueStartOptions {
-            paths: &self.paths,
-            public_socks_port: usque_port,
-            protocol,
-            multiplex: settings.multiplex,
-            ipv6_enabled: settings.ipv6_enabled,
-            custom_endpoint: &settings.custom_endpoint,
-            logger: &self.logger,
-        })?;
+        let generation = g.connect_generation;
+        g.telemetry.latency_ms = None;
+        g.last_test = None;
+        if g.status.is_connected() {
+            g.status = TunnelStatus::Reconnecting { attempt: 1 };
+        }
+        drop(g);
+        // An accepted CONNECT-IP stream alone does not establish that the IP path works.
+        // Keep network waits outside the UI mutex. Publish only a verified generation.
+        let mut candidate = MasqueManager::new();
+        let auto = settings.protocol_mode == ProtocolMode::Auto && !fallback;
+        let mut attempt = 0;
+        let (actual, rtt) = loop {
+            if self.is_connect_cancelled(generation) {
+                return Err("Connection cancelled".into());
+            }
+            let force_h2 = auto && attempt == 2;
+            let result = candidate
+                .start(MasqueStartOptions {
+                    auto: auto && !force_h2,
+                    congestion: settings.congestion_control,
+                    paths: &self.paths,
+                    public_socks_port: masque_port,
+                    protocol: if force_h2 {
+                        ActiveProtocol::Http2
+                    } else {
+                        protocol
+                    },
+                    multiplex: settings.multiplex,
+                    ipv6_enabled: settings.ipv6_enabled,
+                    custom_endpoint: &settings.custom_endpoint,
+                    logger: &self.logger,
+                })
+                .and_then(|active| {
+                    probe_socks5_health(masque_port, HEALTH_PROBE_TIMEOUT)?;
+                    let warm = probe_socks5_health(masque_port, HEALTH_PROBE_TIMEOUT)?;
+                    if candidate.protocol() != Some(active) {
+                        return Err("Tunnel closed during verification".into());
+                    }
+                    Ok((active, warm))
+                });
+            match result {
+                Ok(pair) => break pair,
+                Err(error) => {
+                    candidate.stop();
+                    if self.is_connect_cancelled(generation) {
+                        return Err("Connection cancelled".into());
+                    }
+                    if attempt >= if auto { 2 } else { 1 } {
+                        return Err(format!("MASQUE path verification failed: {error}"));
+                    }
+                    attempt += 1;
+                    self.logger.warn(&format!("Retrying MASQUE path ({error})"));
+                    thread::sleep(Duration::from_millis(300));
+                }
+            }
+        };
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| "Controller state poisoned".to_string())?;
+        if g.connect_generation != generation
+            || !g.should_stay_connected
+            || self.shutdown_flag.load(Ordering::Acquire)
+        {
+            return Err("Connection cancelled".into());
+        }
+        g.masque = candidate;
+        g.telemetry.latency_ms = Some(rtt);
 
-        // Atomically point Watchdog (and SocksRouter when enabled) to the active `usque` port.
-        self.internal_socks_port.store(usque_port, Ordering::Release);
+        // Atomically point Watchdog (and SocksRouter when enabled) to the active `masque` port.
+        self.internal_socks_port
+            .store(masque_port, Ordering::Release);
 
         let pac_url = match g.pac_server.as_ref() {
             Some(server) => {
@@ -468,13 +541,18 @@ impl Controller {
         };
 
         g.socks_port = socks_port;
-        g.active_protocol = protocol;
-        g.fallback_active = fallback;
+        g.active_protocol = actual;
+        g.fallback_active = fallback
+            || (actual == ActiveProtocol::Http2 && settings.protocol_mode == ProtocolMode::Auto);
         g.last_io = None;
         g.telemetry.down_bytes_per_sec = 0.0;
         g.telemetry.up_bytes_per_sec = 0.0;
         drop(g);
 
+        let _pac = self.pac_update.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_connect_cancelled(generation) {
+            return Err("Connection cancelled".into());
+        }
         match settings.routing_mode {
             RoutingMode::AutoSystemPac => {
                 apply_system_pac(&self.paths, &pac_url)?;
@@ -484,11 +562,14 @@ impl Controller {
                     g.last_proxy_check = Instant::now();
                 }
                 if conflict {
-                    self.logger.warn("Manual proxy (ProxyEnable=1) is active; PAC may be overridden.");
+                    self.logger
+                        .warn("Manual proxy (ProxyEnable=1) is active; PAC may be overridden.");
                 }
             }
             RoutingMode::ManualFoxyProxy => {
-                let _ = cleanup_pac_if_owned(&self.paths);
+                if !cfg!(test) {
+                    let _ = cleanup_pac_if_owned(&self.paths);
+                }
                 let conflict = is_manual_proxy_enabled();
                 if let Ok(mut g) = self.inner.lock() {
                     g.manual_proxy_conflict = conflict;
@@ -501,19 +582,31 @@ impl Controller {
     }
 
     fn stop_pipeline(&self) {
-        self.internal_socks_port.store(0, Ordering::Release);
-        let _ = cleanup_pac_if_owned(&self.paths);
-        if let Ok(mut g) = self.inner.lock() {
-            g.usque.stop();
-            if let Some(mut router) = g.socks_router.take() {
-                router.stop();
+        self.stop_pipeline_if_current(None);
+    }
+
+    fn stop_pipeline_if_current(&self, generation: Option<u64>) {
+        let pac = self.pac_update.lock().unwrap_or_else(|e| e.into_inner());
+        let resources = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if generation.is_some_and(|expected| expected != g.connect_generation) {
+                return;
             }
-            if let Some(mut srv) = g.pac_server.take() {
-                srv.stop();
-            }
+            self.internal_socks_port.store(0, Ordering::Release);
             g.last_io = None;
             g.telemetry = TelemetrySnapshot::default();
+            (
+                std::mem::take(&mut g.masque),
+                g.socks_router.take(),
+                g.pac_server.take(),
+            )
+        };
+        if !cfg!(test) {
+            let _ = cleanup_pac_if_owned(&self.paths);
         }
+        drop(pac);
+        // Joining the engine and PAC threads can block. Keep the UI mutex free.
+        drop(resources);
     }
 
     pub fn disconnect(&self) {
@@ -533,7 +626,8 @@ impl Controller {
 
     pub fn disconnect_async(self: &Arc<Self>) {
         self.cancel_connect.store(true, Ordering::Release);
-        if let Ok(mut g) = self.inner.lock() {
+        let generation = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.should_stay_connected = false;
             g.pause_generation = g.pause_generation.wrapping_add(1);
             g.connect_generation = g.connect_generation.wrapping_add(1);
@@ -541,17 +635,22 @@ impl Controller {
             g.fallback_active = false;
             g.last_io = None;
             g.telemetry = TelemetrySnapshot::default();
-        }
+            g.connect_generation
+        };
         self.set_status(TunnelStatus::Disconnected);
         self.wake_cv.notify_all();
 
         let ctrl = Arc::clone(self);
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name("fluxway-disconnect".to_string())
             .spawn(move || {
-                ctrl.stop_pipeline();
+                ctrl.stop_pipeline_if_current(Some(generation));
                 ctrl.logger.info("Tunnel disconnected.");
-            });
+            })
+            .is_err()
+        {
+            self.stop_pipeline_if_current(Some(generation));
+        }
     }
 
     pub fn toggle(self: &Arc<Self>) {
@@ -570,29 +669,31 @@ impl Controller {
     pub fn pause_for(self: &Arc<Self>, duration: Duration) {
         self.cancel_connect.store(true, Ordering::Release);
         let resume_at = unix_now_secs().saturating_add(duration.as_secs());
-        let pause_gen = match self.inner.lock() {
+        let (pause_gen, generation) = match self.inner.lock() {
             Ok(mut g) => {
                 g.should_stay_connected = false;
                 g.connect_generation = g.connect_generation.wrapping_add(1);
                 g.pause_generation = g.pause_generation.wrapping_add(1);
                 g.last_io = None;
                 g.telemetry = TelemetrySnapshot::default();
-                g.pause_generation
+                (g.pause_generation, g.connect_generation)
             }
             Err(_) => return,
         };
         self.set_status(TunnelStatus::Paused {
             resume_at_epoch: resume_at,
         });
-        self.logger
-            .info(&format!("Tunnel paused for {} min.", duration.as_secs() / 60));
+        self.logger.info(&format!(
+            "Tunnel paused for {} min.",
+            duration.as_secs() / 60
+        ));
         self.wake_cv.notify_all();
 
         let ctrl = Arc::clone(self);
         let _ = thread::Builder::new()
             .name("fluxway-pause".to_string())
             .spawn(move || {
-                ctrl.stop_pipeline();
+                ctrl.stop_pipeline_if_current(Some(generation));
                 let deadline = Instant::now() + duration;
                 loop {
                     let now = Instant::now();
@@ -643,7 +744,8 @@ impl Controller {
         let _ = thread::Builder::new()
             .name("fluxway-wake".to_string())
             .spawn(move || {
-                ctrl.logger.info("System resumed from sleep; refreshing tunnel...");
+                ctrl.logger
+                    .info("System resumed from sleep; refreshing tunnel...");
                 thread::sleep(Duration::from_secs(2));
                 if ctrl.shutdown_flag.load(Ordering::Acquire) {
                     return;
@@ -660,8 +762,9 @@ impl Controller {
     }
 
     pub fn refresh_tunnel(&self, reason: &str) {
-        let (should_stay, proto, fallback, settings) = match self.inner.lock() {
+        let (generation, should_stay, proto, fallback, settings) = match self.inner.lock() {
             Ok(g) => (
+                g.connect_generation,
                 g.should_stay_connected,
                 g.active_protocol,
                 g.fallback_active,
@@ -673,27 +776,33 @@ impl Controller {
             return;
         }
 
-        self.logger.info(&format!("Refreshing tunnel ({reason})..."));
+        self.logger
+            .info(&format!("Refreshing tunnel ({reason})..."));
         self.set_status(TunnelStatus::Reconnecting { attempt: 1 });
-        if !wait_for_network(&self.shutdown_flag, &self.logger) {
+        if !wait_for_network(&self.shutdown_flag, &self.logger)
+            || self.is_connect_cancelled(generation)
+        {
             return;
         }
 
-        if let Err(e) = self.start_pipeline(proto, fallback, &settings) {
-            self.logger.error(&format!("Refresh failed ({reason}): {e}"));
+        let result = self.start_pipeline(proto, fallback, &settings);
+        if self.is_connect_cancelled(generation) {
+            return;
+        }
+        if let Err(e) = result {
+            self.logger
+                .error(&format!("Refresh failed ({reason}): {e}"));
             self.set_status(TunnelStatus::Error(e));
             return;
         }
 
-        self.set_status(TunnelStatus::Connected {
-            protocol: proto,
-            fallback,
-        });
+        self.report_connected();
         self.logger.info(&format!("Tunnel refreshed ({reason})."));
     }
 
     pub fn regenerate_warp_identity_manual(self: &Arc<Self>) -> Result<(), String> {
-        self.logger.info("Manual WARP identity regeneration requested...");
+        self.logger
+            .info("Manual WARP identity regeneration requested...");
         let was_connected = self
             .inner
             .lock()
@@ -705,7 +814,7 @@ impl Controller {
         }
         self.set_status(TunnelStatus::RegisteringWarp);
 
-        UsqueManager::register_warp_identity(&self.paths, &self.logger, true)?;
+        MasqueManager::register_warp_identity(&self.paths, &self.logger, true)?;
 
         if let Ok(mut g) = self.inner.lock() {
             g.settings.last_identity_regen_epoch = unix_now_secs();
@@ -745,6 +854,7 @@ impl Controller {
             let needs_bg = connected
                 && (old.routing_mode != clean.routing_mode
                     || old.protocol_mode != clean.protocol_mode
+                    || old.congestion_control != clean.congestion_control
                     || old.multiplex != clean.multiplex
                     || old.ipv6_enabled != clean.ipv6_enabled
                     || old.custom_endpoint != clean.custom_endpoint);
@@ -754,13 +864,20 @@ impl Controller {
             } else {
                 None
             };
-            (connected, g.active_protocol, g.fallback_active, pac_url, gen)
+            (
+                connected,
+                g.active_protocol,
+                g.fallback_active,
+                pac_url,
+                gen,
+            )
         };
 
         if connected {
             if let Some(reconfig_gen) = gen {
                 let routing_changed = old.routing_mode != clean.routing_mode;
                 let needs_restart = old.protocol_mode != clean.protocol_mode
+                    || old.congestion_control != clean.congestion_control
                     || old.multiplex != clean.multiplex
                     || old.ipv6_enabled != clean.ipv6_enabled
                     || old.custom_endpoint != clean.custom_endpoint;
@@ -772,6 +889,10 @@ impl Controller {
                             return;
                         }
                         if routing_changed {
+                            let _pac = ctrl.pac_update.lock().unwrap_or_else(|e| e.into_inner());
+                            if ctrl.is_connect_cancelled(reconfig_gen) {
+                                return;
+                            }
                             match clean.routing_mode {
                                 RoutingMode::AutoSystemPac => {
                                     if let Some(url) = pac_url {
@@ -795,13 +916,16 @@ impl Controller {
                                 ProtocolMode::Http3 => ActiveProtocol::Http3,
                                 ProtocolMode::Http2 => ActiveProtocol::Http2,
                             };
-                            let target_fallback = clean.protocol_mode == ProtocolMode::Auto && fallback;
-                            let _ = ctrl.start_pipeline(target_proto, target_fallback, &clean);
+                            let target_fallback =
+                                clean.protocol_mode == ProtocolMode::Auto && fallback;
+                            if let Err(e) =
+                                ctrl.start_pipeline(target_proto, target_fallback, &clean)
+                            {
+                                ctrl.set_status(TunnelStatus::Error(e));
+                                return;
+                            }
                             if !ctrl.is_connect_cancelled(reconfig_gen) {
-                                ctrl.set_status(TunnelStatus::Connected {
-                                    protocol: target_proto,
-                                    fallback: target_fallback,
-                                });
+                                ctrl.report_connected();
                             }
                         } else {
                             ctrl.notify_listener();
@@ -815,7 +939,7 @@ impl Controller {
     }
 
     pub fn run_youtube_test_async(self: &Arc<Self>) -> bool {
-        let socks_port = {
+        let (socks_port, generation) = {
             let Ok(mut g) = self.inner.lock() else {
                 return false;
             };
@@ -823,15 +947,14 @@ impl Controller {
                 return false;
             }
             g.test_running = true;
-            if g.status.is_connected() {
-                Some(g.socks_port)
-            } else {
-                None
-            }
+            (
+                g.status.is_connected().then_some(g.socks_port),
+                g.connect_generation,
+            )
         };
 
         let ctrl = Arc::clone(self);
-        let _ = thread::Builder::new()
+        if let Err(error) = thread::Builder::new()
             .name("yt-bench".to_string())
             .spawn(move || {
                 struct ResetTestFlag<'a>(&'a Controller);
@@ -845,26 +968,30 @@ impl Controller {
                 }
                 let _reset = ResetTestFlag(&ctrl);
 
-                ctrl.logger.info("Running YouTube Direct vs. Tunnel test...");
+                ctrl.logger
+                    .info("Running YouTube Direct vs. Tunnel test...");
                 let result = run_youtube_comparison(socks_port);
                 ctrl.logger.info(&format!(
                     "YouTube test done: {:?} ({})",
                     result.verdict, result.detail
                 ));
                 if let Ok(mut g) = ctrl.inner.lock() {
-                    if let Some(t_lat) = result.tunnel_latency_ms {
-                        g.telemetry.latency_ms = Some(t_lat);
-                    }
-                    g.last_test = Some(result);
+                    g.record_benchmark(generation, result);
                 }
-            });
+            })
+        {
+            if let Ok(mut g) = self.inner.lock() {
+                g.test_running = false;
+            }
+            self.logger.error(&format!("Cannot start speed test: {error}"));
+            self.notify_listener();
+            return false;
+        }
         true
     }
 
     /// Reads live byte rates from either the async `SocksRouter` exact counters (Traffic Log ON)
-    /// or directly from `usque.exe` via Win32 `GetProcessIoCounters` (Direct Bypass, zero proxy hop).
-    /// On Windows 11, Go/QUIC Winsock (`AFD.SYS`) traffic reports under `OtherTransferCount`, so
-    /// Direct Bypass combines `ReadTransferCount + OtherTransferCount` as download bytes.
+    /// or directly from the embedded engine via SOCKS5 byte counters (Direct Bypass, zero proxy hop).
     /// Called ONLY while the Slint window is open (zero overhead when dropped to tray).
     pub fn sample_telemetry_if_window_open(&self) -> TelemetrySnapshot {
         let Ok(mut g) = self.inner.lock() else {
@@ -880,8 +1007,7 @@ impl Controller {
         let (down_total, up_total) = if g.socks_router.is_some() {
             self.traffic_log.byte_totals()
         } else {
-            let (read_b, write_b, other_b) = g.usque.sample_io_counters();
-            (read_b.saturating_add(other_b), write_b)
+            g.masque.byte_totals()
         };
 
         let now = Instant::now();
@@ -906,15 +1032,14 @@ impl Controller {
 
     /// Fast synchronous PAC cleanup for `WM_QUERYENDSESSION` / `WM_ENDSESSION`.
     pub fn emergency_shutdown_pac(&self) {
-        let _ = cleanup_pac_if_owned(&self.paths);
+        if !cfg!(test) {
+            let _ = cleanup_pac_if_owned(&self.paths);
+        }
     }
 
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::Release);
-        self.cancel_connect.store(true, Ordering::Release);
-        self.wake_cv.notify_all();
-        self.stop_pipeline();
-        self.set_status(TunnelStatus::Disconnected);
+        self.disconnect();
     }
 
     fn spawn_watchdog(ctrl: Arc<Self>) {
@@ -926,14 +1051,26 @@ impl Controller {
                         Ok(g) => g,
                         Err(_) => return,
                     };
-                    let (mut _g, _) = match ctrl.wake_cv.wait_timeout(guard, WATCHDOG_INTERVAL) {
-                        Ok(pair) => pair,
-                        Err(_) => return,
-                    };
+                    let (mut _g, timeout) =
+                        match ctrl.wake_cv.wait_timeout(guard, WATCHDOG_INTERVAL) {
+                            Ok(pair) => pair,
+                            Err(_) => return,
+                        };
                     if ctrl.shutdown_flag.load(Ordering::Acquire) {
                         return;
                     }
+                    // A connect notification already follows two successful probes.
+                    // Let the new tunnel idle before starting periodic checks.
+                    if !timeout.timed_out() || _g.test_running {
+                        continue;
+                    }
+                    if let Some(active) = _g.masque.protocol() {
+                        _g.active_protocol = active;
+                        _g.fallback_active = active == ActiveProtocol::Http2
+                            && _g.settings.protocol_mode == ProtocolMode::Auto;
+                    }
                     let should_check = _g.should_stay_connected && _g.status.is_connected();
+                    let generation = _g.connect_generation;
                     let fallback_port = _g.socks_port;
                     drop(_g);
 
@@ -941,36 +1078,50 @@ impl Controller {
                         continue;
                     }
 
-                    // Probe internal `usque` port directly so watchdog probes do not pollute traffic log.
+                    // Probe internal `masque` port directly so watchdog probes do not pollute traffic log.
                     let internal = ctrl.internal_socks_port.load(Ordering::Acquire);
-                    let probe_port = if internal > 0 { internal } else { fallback_port };
+                    let probe_port = if internal > 0 {
+                        internal
+                    } else {
+                        fallback_port
+                    };
 
                     match probe_socks5_health(probe_port, HEALTH_PROBE_TIMEOUT) {
                         Ok(rtt_ms) => {
                             if let Ok(mut g) = ctrl.inner.lock() {
+                                if g.connect_generation != generation || !g.status.is_connected() {
+                                    continue;
+                                }
                                 g.consecutive_failures = 0;
                                 g.telemetry.latency_ms = Some(rtt_ms);
                             }
                             ctrl.notify_listener();
                         }
                         Err(err) => {
-                            ctrl.handle_watchdog_failure(&err);
+                            ctrl.handle_watchdog_failure(generation, &err);
                         }
                     }
                 }
             });
     }
 
-    fn handle_watchdog_failure(&self, err: &str) {
+    fn handle_watchdog_failure(&self, generation: u64, err: &str) {
         let (failures, proto, settings) = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
-            if !g.should_stay_connected || g.status.is_paused() {
+            if g.connect_generation != generation
+                || !g.should_stay_connected
+                || !g.status.is_connected()
+            {
                 return;
             }
             g.consecutive_failures = g.consecutive_failures.saturating_add(1);
-            (g.consecutive_failures, g.active_protocol, g.settings.clone())
+            (
+                g.consecutive_failures,
+                g.active_protocol,
+                g.settings.clone(),
+            )
         };
 
         self.logger
@@ -985,7 +1136,8 @@ impl Controller {
                 .warn("Switching HTTP/3 -> HTTP/2 fallback due to repeated failures.");
             self.set_status(TunnelStatus::Reconnecting { attempt: failures });
             if let Err(e) = self.start_pipeline(ActiveProtocol::Http2, true, &settings) {
-                self.logger.error(&format!("H2 fallback restart failed: {e}"));
+                self.logger
+                    .error(&format!("H2 fallback restart failed: {e}"));
                 return;
             }
             if let Ok(mut g) = self.inner.lock() {
@@ -1009,11 +1161,13 @@ impl Controller {
             let now = unix_now_secs();
             let elapsed = now.saturating_sub(settings.last_identity_regen_epoch);
             if elapsed >= IDENTITY_REGEN_COOLDOWN_SECS {
-                self.logger
-                    .warn("Persistent failures; regenerating WARP identity (45m cooldown elapsed).");
+                self.logger.warn(
+                    "Persistent failures; regenerating WARP identity (45m cooldown elapsed).",
+                );
                 self.stop_pipeline();
                 self.set_status(TunnelStatus::RegisteringWarp);
-                if let Err(e) = UsqueManager::register_warp_identity(&self.paths, &self.logger, true)
+                if let Err(e) =
+                    MasqueManager::register_warp_identity(&self.paths, &self.logger, true)
                 {
                     self.logger.error(&format!("Auto WARP regen failed: {e}"));
                 } else if let Ok(mut g) = self.inner.lock() {
@@ -1061,5 +1215,41 @@ impl Controller {
                     }
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+    use crate::network::speed_test::TestVerdict;
+
+    fn benchmark() -> TunnelTestResult {
+        TunnelTestResult {
+            direct_latency_ms: 42,
+            direct_mbps: 500.0,
+            tunnel_latency_ms: Some(1_012),
+            tunnel_mbps: Some(300.0),
+            verdict: TestVerdict::DirectClean,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn http_benchmark_keeps_socks_connect_latency() {
+        let mut state = Inner::new(Settings::default(), false);
+        state.telemetry.latency_ms = Some(117);
+        state.record_benchmark(state.connect_generation, benchmark());
+        assert_eq!(state.telemetry.latency_ms, Some(117));
+        assert_eq!(state.last_test.unwrap().tunnel_latency_ms, Some(1_012));
+    }
+
+    #[test]
+    fn late_benchmark_cannot_repopulate_reconnected_session() {
+        let mut state = Inner::new(Settings::default(), false);
+        let previous = state.connect_generation;
+        state.connect_generation += 1;
+        state.record_benchmark(previous, benchmark());
+        assert!(state.last_test.is_none());
+        assert!(state.telemetry.latency_ms.is_none());
     }
 }

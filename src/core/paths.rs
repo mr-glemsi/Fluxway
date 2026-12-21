@@ -69,18 +69,6 @@ impl AppPaths {
         self.data_dir.join("config.json")
     }
 
-    pub fn runtime_config_json(&self) -> PathBuf {
-        self.data_dir.join("runtime_config.json")
-    }
-
-    pub fn usque_exe(&self) -> PathBuf {
-        self.data_dir.join("usque.exe")
-    }
-
-    pub fn usque_version_txt(&self) -> PathBuf {
-        self.data_dir.join("usque_version.txt")
-    }
-
     pub fn pac_backup_json(&self) -> PathBuf {
         self.data_dir.join("pac_backup.json")
     }

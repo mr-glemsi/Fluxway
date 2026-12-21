@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{copy_bidirectional_with_sizes, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{
+    copy_bidirectional_with_sizes, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -20,7 +22,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RELAY_BUF_SIZE: usize = 256 * 1024;
 
 /// High-throughput async Tokio SOCKS5 router that decouples the browser/PAC-facing
-/// `public_port` from `usque`'s internal dynamic port (`Arc<AtomicU16>`).
+/// `public_port` from `masque`'s internal dynamic port (`Arc<AtomicU16>`).
 /// Performs ZERO local DNS resolution and ZERO TLS inspection: reads only the RFC 1928
 /// `CONNECT` target (`host:port`) verbatim, then relays with 128 KB async buffers.
 pub struct SocksRouter {
@@ -35,7 +37,7 @@ impl SocksRouter {
         internal_port: Arc<AtomicU16>,
         traffic_log: TrafficLog,
     ) -> Result<Self, String> {
-        let rt = network_runtime();
+        let rt = network_runtime()?;
         let mut port = allocate_port(preferred_port)?;
         let listener = match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
             Ok(l) => l,
@@ -59,11 +61,16 @@ impl SocksRouter {
         let stop_bg = Arc::clone(&stop_flag);
 
         let task = rt.spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 if stop_bg.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok((client, _)) = tokio_listener.accept().await else {
+                let accepted = tokio::select! {
+                result=tokio_listener.accept()=>result,
+                Some(_)=connections.join_next(), if !connections.is_empty()=>continue,
+                };
+                let Ok((client, _)) = accepted else {
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
@@ -74,7 +81,7 @@ impl SocksRouter {
                 }
                 let ip_ref = Arc::clone(&internal_port);
                 let log_ref = traffic_log.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     handle_client(client, ip_ref, log_ref).await;
                 });
             }
@@ -126,7 +133,13 @@ async fn handle_client(
         };
         let _ = upstream.set_nodelay(true);
         let mut counted = CountingStream::new(client, traffic_log);
-        let _ = copy_bidirectional_with_sizes(&mut counted, &mut upstream, RELAY_BUF_SIZE, RELAY_BUF_SIZE).await;
+        let _ = copy_bidirectional_with_sizes(
+            &mut counted,
+            &mut upstream,
+            RELAY_BUF_SIZE,
+            RELAY_BUF_SIZE,
+        )
+        .await;
         return;
     }
 
@@ -139,7 +152,7 @@ async fn handle_client(
         }
     };
 
-    // 2. Connect to internal `usque` SOCKS5 port.
+    // 2. Connect to internal `masque` SOCKS5 port.
     let upstream_opt = if upstream_port > 0 {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, upstream_port));
         timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
@@ -152,11 +165,15 @@ async fn handle_client(
 
     let Some(mut upstream) = upstream_opt else {
         let _ = client.write_all(&[0x05, 0x00]).await;
-        if let Ok(Ok((_, cmd, target))) = timeout(HANDSHAKE_TIMEOUT, read_socks5_request(&mut client)).await {
+        if let Ok(Ok((_, cmd, target))) =
+            timeout(HANDSHAKE_TIMEOUT, read_socks5_request(&mut client)).await
+        {
             if cmd == 0x01 || cmd == 0x03 {
                 traffic_log.record(target, TrafficStatus::Error);
             }
-            let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            let _ = client
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
         }
         let _ = client.shutdown().await;
         return;
@@ -179,15 +196,19 @@ async fn handle_client(
     }
 
     // 4. Parse RFC 1928 request target verbatim (NO local DNS resolution for ATYP=0x03).
-    let (req_bytes, cmd, target) = match timeout(HANDSHAKE_TIMEOUT, read_socks5_request(&mut client)).await {
-        Ok(Ok(v)) => v,
-        _ => {
-            let _ = client.shutdown().await;
-            return;
-        }
-    };
+    let (req_bytes, cmd, target) =
+        match timeout(HANDSHAKE_TIMEOUT, read_socks5_request(&mut client)).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                let _ = client.shutdown().await;
+                return;
+            }
+        };
 
-    if !matches!(timeout(HANDSHAKE_TIMEOUT, upstream.write_all(&req_bytes)).await, Ok(Ok(()))) {
+    if !matches!(
+        timeout(HANDSHAKE_TIMEOUT, upstream.write_all(&req_bytes)).await,
+        Ok(Ok(()))
+    ) {
         if cmd == 0x01 || cmd == 0x03 {
             traffic_log.record(target, TrafficStatus::Error);
         }
@@ -196,17 +217,21 @@ async fn handle_client(
     }
 
     // 5. Read upstream reply verbatim and forward to client.
-    let (reply_bytes, rep) = match timeout(HANDSHAKE_TIMEOUT, read_socks5_reply(&mut upstream)).await {
-        Ok(Ok(v)) => v,
-        _ => {
-            if cmd == 0x01 || cmd == 0x03 {
-                traffic_log.record(target, TrafficStatus::Error);
+    let (reply_bytes, rep) =
+        match timeout(HANDSHAKE_TIMEOUT, read_socks5_reply(&mut upstream)).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                if cmd == 0x01 || cmd == 0x03 {
+                    traffic_log.record(target, TrafficStatus::Error);
+                }
+                let _ = client.shutdown().await;
+                return;
             }
-            let _ = client.shutdown().await;
-            return;
-        }
-    };
-    let send_ok = matches!(timeout(HANDSHAKE_TIMEOUT, client.write_all(&reply_bytes)).await, Ok(Ok(())));
+        };
+    let send_ok = matches!(
+        timeout(HANDSHAKE_TIMEOUT, client.write_all(&reply_bytes)).await,
+        Ok(Ok(()))
+    );
 
     if cmd == 0x01 || cmd == 0x03 {
         let status = if rep == 0x00 && send_ok {
@@ -224,7 +249,9 @@ async fn handle_client(
 
     // 6. Pure non-blocking 128 KB async bidirectional relay (no TLS inspection, zero-alloc counters).
     let mut counted = CountingStream::new(client, traffic_log);
-    let _ = copy_bidirectional_with_sizes(&mut counted, &mut upstream, RELAY_BUF_SIZE, RELAY_BUF_SIZE).await;
+    let _ =
+        copy_bidirectional_with_sizes(&mut counted, &mut upstream, RELAY_BUF_SIZE, RELAY_BUF_SIZE)
+            .await;
 }
 
 /// Thin zero-allocation wrapper around the client `TcpStream` that records exact

@@ -3,7 +3,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{
+    CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel,
+};
 
 use crate::core::controller::Controller;
 use crate::core::settings::{sanitize_domain, ActiveProtocol, ProtocolMode, RoutingMode};
@@ -62,8 +64,8 @@ thread_local! {
 }
 
 fn trim_if_all_windows_closed() {
-    let none_open = ACTIVE_WINDOW.with(|w| w.borrow().is_none())
-        && ACTIVE_POPUP.with(|p| p.borrow().is_none());
+    let none_open =
+        ACTIVE_WINDOW.with(|w| w.borrow().is_none()) && ACTIVE_POPUP.with(|p| p.borrow().is_none());
     if none_open {
         trim_process_working_set();
     }
@@ -93,11 +95,7 @@ pub fn drop_window() {
 
 /// Toggles the frameless tray Mini-Popup (`290×210 px`). Cancelled silently if a
 /// double-click bumped `POPUP_GENERATION` before this invocation ran on the UI thread.
-pub fn toggle_mini_popup(
-    controller: Arc<Controller>,
-    updater: Arc<Updater>,
-    expected_gen: u64,
-) {
+pub fn toggle_mini_popup(controller: Arc<Controller>, updater: Arc<Updater>, expected_gen: u64) {
     if expected_gen != current_popup_generation() {
         return;
     }
@@ -158,8 +156,9 @@ pub fn toggle_mini_popup(
     let on_deactivate: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
         let _ = slint::invoke_from_event_loop(drop_mini_popup);
     });
-    let hwnd = configure_mini_popup_window(MINI_POPUP_TITLE, 290.0, 210.0, Arc::clone(&on_deactivate))
-        .unwrap_or(0);
+    let hwnd =
+        configure_mini_popup_window(MINI_POPUP_TITLE, 290.0, 210.0, Arc::clone(&on_deactivate))
+            .unwrap_or(0);
 
     let setup_timer = Timer::default();
     if hwnd == 0 {
@@ -168,12 +167,8 @@ pub fn toggle_mini_popup(
         setup_timer.start(TimerMode::Repeated, Duration::from_millis(15), move || {
             let mut count = retries.borrow_mut();
             *count += 1;
-            let found = configure_mini_popup_window(
-                MINI_POPUP_TITLE,
-                290.0,
-                210.0,
-                Arc::clone(&deact),
-            );
+            let found =
+                configure_mini_popup_window(MINI_POPUP_TITLE, 290.0, 210.0, Arc::clone(&deact));
             let done = found.is_some() || *count >= 15;
             drop(count);
             if let Some(h) = found {
@@ -232,7 +227,9 @@ pub fn open_or_focus_window(controller: Arc<Controller>, updater: Arc<Updater>) 
     }
 
     let Ok(window) = MainWindow::new() else {
-        controller.logger().error("Failed to instantiate Slint MainWindow");
+        controller
+            .logger()
+            .error("Failed to instantiate Slint MainWindow");
         return;
     };
 
@@ -425,14 +422,6 @@ fn bind_callbacks(window: &MainWindow, controller: &Arc<Controller>, updater: &A
     {
         let upd = Arc::clone(updater);
         let ctrl = Arc::clone(controller);
-        window.on_update_usque(move || {
-            upd.update_usque_engine_async(Arc::clone(&ctrl));
-            sync_open_window(&ctrl, &upd);
-        });
-    }
-    {
-        let upd = Arc::clone(updater);
-        let ctrl = Arc::clone(controller);
         window.on_start_app_update(move || {
             upd.download_app_update_async();
             sync_open_window(&ctrl, &upd);
@@ -498,6 +487,18 @@ fn bind_callbacks(window: &MainWindow, controller: &Arc<Controller>, updater: &A
         });
     }
 
+    {
+        let ctrl = Arc::clone(controller);
+        let upd = Arc::clone(updater);
+        window.on_set_congestion(move |index| {
+            let mut st = ctrl.settings();
+            st.congestion_control = fluxway_masque::Congestion::ALL[index.clamp(0, 2) as usize];
+            if let Err(e) = ctrl.update_settings(st) {
+                show_toast(e);
+            }
+            sync_open_window(&ctrl, &upd);
+        });
+    }
     // Advanced: custom WARP endpoint
     {
         let ctrl = Arc::clone(controller);
@@ -706,6 +707,7 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
             w.set_t_routing_auto(s.routing_auto.into());
             w.set_t_routing_manual(s.routing_manual.into());
             w.set_t_protocol(s.protocol.into());
+            w.set_t_congestion(s.congestion.into());
             w.set_t_multiplex(s.multiplex.into());
             w.set_t_multiplex_hint(s.multiplex_hint.into());
             w.set_t_win_start(s.start_with_windows.into());
@@ -713,7 +715,6 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
             w.set_t_start_minimized(s.start_minimized.into());
             w.set_t_language(s.language.into());
             w.set_t_check_updates(s.check_updates.into());
-            w.set_t_update_usque(s.update_usque_btn.into());
             w.set_t_adv_gate_title(s.adv_gate_title.into());
             w.set_t_adv_gate_desc(s.adv_gate_desc.into());
             w.set_t_adv_gate_open(s.adv_gate_open.into());
@@ -742,16 +743,8 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
             w.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
             cache.app_version_set = true;
         }
-        w.set_usque_version(snap.usque_version.clone().into());
+        w.set_masque_version(snap.masque_version.clone().into());
         w.set_update_checking(matches!(upd.stage, UpdateStage::Checking));
-        w.set_usque_update_available(upd.usque_update_available);
-        w.set_usque_updating(upd.usque_updating);
-        w.set_usque_latest_label(
-            upd.usque_latest_version
-                .clone()
-                .unwrap_or_default()
-                .into(),
-        );
 
         match &upd.stage {
             UpdateStage::Available { version, .. } => {
@@ -804,14 +797,6 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
                 2,
                 s.status_waiting_network.to_string(),
                 s.sub_waiting_network.to_string(),
-                s.btn_disconnect,
-                "--",
-                0,
-            ),
-            TunnelStatus::DownloadingEngine { progress } => (
-                2,
-                format!("{} ({:.0}%)", s.status_downloading_engine, progress * 100.0),
-                s.sub_downloading_engine.to_string(),
                 s.btn_disconnect,
                 "--",
                 0,
@@ -974,6 +959,7 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
             ProtocolMode::Http3 => 1,
             ProtocolMode::Http2 => 2,
         });
+        w.set_congestion(settings.congestion_control as i32);
         w.set_multiplex(settings.multiplex as i32);
         w.set_start_with_windows(settings.start_with_windows);
         w.set_auto_connect(settings.auto_connect);
@@ -1059,11 +1045,34 @@ pub fn sync_open_popup(controller: &Arc<Controller>) {
         let s = strings_for(&settings.language);
 
         let (kind, title, pill_text, pill_kind, btn_lbl) = match &snap.status {
-            TunnelStatus::Disconnected => (0, s.status_disconnected.to_string(), "--".to_string(), 0, s.btn_connect),
-            TunnelStatus::WaitingForNetwork => (2, s.status_waiting_network.to_string(), "...".to_string(), 2, s.btn_disconnect),
-            TunnelStatus::DownloadingEngine { progress } => (2, format!("{} {:.0}%", s.status_downloading_engine, progress * 100.0), "...".to_string(), 2, s.btn_disconnect),
-            TunnelStatus::RegisteringWarp => (2, s.status_registering.to_string(), "WARP".to_string(), 2, s.btn_disconnect),
-            TunnelStatus::Connecting => (2, s.status_connecting.to_string(), "-- ms".to_string(), 2, s.btn_disconnect),
+            TunnelStatus::Disconnected => (
+                0,
+                s.status_disconnected.to_string(),
+                "--".to_string(),
+                0,
+                s.btn_connect,
+            ),
+            TunnelStatus::WaitingForNetwork => (
+                2,
+                s.status_waiting_network.to_string(),
+                "...".to_string(),
+                2,
+                s.btn_disconnect,
+            ),
+            TunnelStatus::RegisteringWarp => (
+                2,
+                s.status_registering.to_string(),
+                "WARP".to_string(),
+                2,
+                s.btn_disconnect,
+            ),
+            TunnelStatus::Connecting => (
+                2,
+                s.status_connecting.to_string(),
+                "-- ms".to_string(),
+                2,
+                s.btn_disconnect,
+            ),
             TunnelStatus::Connected { protocol, fallback } => {
                 let (proto_tag, pk) = if *fallback {
                     ("H2", 2)
@@ -1084,14 +1093,32 @@ pub fn sync_open_popup(controller: &Arc<Controller>) {
                 };
                 (pk, st_title, pill, pk, s.btn_disconnect)
             }
-            TunnelStatus::Reconnecting { attempt } => (2, format!("{} (#{attempt})", s.status_reconnecting), "...".to_string(), 2, s.btn_disconnect),
+            TunnelStatus::Reconnecting { attempt } => (
+                2,
+                format!("{} (#{attempt})", s.status_reconnecting),
+                "...".to_string(),
+                2,
+                s.btn_disconnect,
+            ),
             TunnelStatus::Paused { resume_at_epoch } => {
                 let remain = resume_at_epoch.saturating_sub(unix_now_secs());
                 let mins = remain / 60;
                 let secs = remain % 60;
-                (2, s.status_paused.to_string(), format!("{mins:02}:{secs:02}"), 2, s.btn_resume)
+                (
+                    2,
+                    s.status_paused.to_string(),
+                    format!("{mins:02}:{secs:02}"),
+                    2,
+                    s.btn_resume,
+                )
             }
-            TunnelStatus::Error(_) => (3, s.status_error.to_string(), "ERR".to_string(), 0, s.btn_connect),
+            TunnelStatus::Error(_) => (
+                3,
+                s.status_error.to_string(),
+                "ERR".to_string(),
+                0,
+                s.btn_connect,
+            ),
         };
 
         p.set_status_kind(kind);
