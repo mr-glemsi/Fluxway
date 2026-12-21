@@ -1293,11 +1293,12 @@ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
 name = "fluxway"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "fluxway-masque",
  "image",
+ "log",
  "p256",
  "rcgen",
  "ring",
@@ -1315,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "fluxway-masque"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1323,6 +1324,8 @@ dependencies = [
  "bytes",
  "h2",
  "http",
+ "httparse",
+ "log",
  "p256",
  "qpack",
  "quinn",

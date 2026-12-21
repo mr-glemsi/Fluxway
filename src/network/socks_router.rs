@@ -70,7 +70,9 @@ impl SocksRouter {
                 result=tokio_listener.accept()=>result,
                 Some(_)=connections.join_next(), if !connections.is_empty()=>continue,
                 };
-                let Ok((client, _)) = accepted else {
+                let Ok((client, _)) =
+                    accepted.inspect_err(|e| log::warn!("Proxy accept failed: {e}"))
+                else {
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
@@ -112,6 +114,19 @@ impl Drop for SocksRouter {
     }
 }
 
+async fn proxy_timeout<T, E: std::fmt::Display>(
+    duration: Duration,
+    operation: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<Result<T, E>, tokio::time::error::Elapsed> {
+    let result = timeout(duration, operation).await;
+    match &result {
+        Err(_) => log::warn!("Local proxy handshake timeout after {duration:?}"),
+        Ok(Err(e)) => log::warn!("Local proxy connection failed: {e}"),
+        Ok(Ok(_)) => {}
+    }
+    result
+}
+
 async fn handle_client(
     mut client: TcpStream,
     internal_port: Arc<AtomicU16>,
@@ -127,7 +142,8 @@ async fn handle_client(
             return;
         }
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, upstream_port));
-        let Ok(Ok(mut upstream)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await else {
+        let Ok(Ok(mut upstream)) = proxy_timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+        else {
             let _ = client.shutdown().await;
             return;
         };
@@ -139,12 +155,29 @@ async fn handle_client(
             RELAY_BUF_SIZE,
             RELAY_BUF_SIZE,
         )
-        .await;
+        .await
+        .inspect_err(|e| log::warn!("Local proxy relay failed: {e}"));
         return;
     }
 
+    // The embedded listener handles HTTP natively. Inspect only the header for
+    // the traffic log; the relay leaves any pipelined TLS bytes untouched.
+    match proxy_timeout(
+        HANDSHAKE_TIMEOUT,
+        fluxway_masque::http_proxy::is_socks5(&client),
+    )
+    .await
+    {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            relay_http(client, upstream_port, traffic_log).await;
+            return;
+        }
+        _ => return,
+    }
+
     // 1. Read SOCKS5 client greeting: VER(1), NMETHODS(1), METHODS(n)
-    let greeting = match timeout(HANDSHAKE_TIMEOUT, read_greeting(&mut client)).await {
+    let greeting = match proxy_timeout(HANDSHAKE_TIMEOUT, read_greeting(&mut client)).await {
         Ok(Ok(g)) => g,
         _ => {
             let _ = client.shutdown().await;
@@ -155,7 +188,7 @@ async fn handle_client(
     // 2. Connect to internal `masque` SOCKS5 port.
     let upstream_opt = if upstream_port > 0 {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, upstream_port));
-        timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        proxy_timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .ok()
             .and_then(Result::ok)
@@ -164,9 +197,10 @@ async fn handle_client(
     };
 
     let Some(mut upstream) = upstream_opt else {
+        log::warn!("SOCKS5 proxy upstream unavailable on port {upstream_port}");
         let _ = client.write_all(&[0x05, 0x00]).await;
         if let Ok(Ok((_, cmd, target))) =
-            timeout(HANDSHAKE_TIMEOUT, read_socks5_request(&mut client)).await
+            proxy_timeout(HANDSHAKE_TIMEOUT, read_socks5_request(&mut client)).await
         {
             if cmd == 0x01 || cmd == 0x03 {
                 traffic_log.record(target, TrafficStatus::Error);
@@ -183,7 +217,7 @@ async fn handle_client(
 
     // 3. Forward greeting verbatim and relay method selection.
     let mut method_sel = [0u8; 2];
-    let step3 = timeout(HANDSHAKE_TIMEOUT, async {
+    let step3 = proxy_timeout(HANDSHAKE_TIMEOUT, async {
         upstream.write_all(&greeting).await?;
         upstream.read_exact(&mut method_sel).await?;
         client.write_all(&method_sel).await?;
@@ -197,7 +231,7 @@ async fn handle_client(
 
     // 4. Parse RFC 1928 request target verbatim (NO local DNS resolution for ATYP=0x03).
     let (req_bytes, cmd, target) =
-        match timeout(HANDSHAKE_TIMEOUT, read_socks5_request(&mut client)).await {
+        match proxy_timeout(HANDSHAKE_TIMEOUT, read_socks5_request(&mut client)).await {
             Ok(Ok(v)) => v,
             _ => {
                 let _ = client.shutdown().await;
@@ -206,7 +240,7 @@ async fn handle_client(
         };
 
     if !matches!(
-        timeout(HANDSHAKE_TIMEOUT, upstream.write_all(&req_bytes)).await,
+        proxy_timeout(HANDSHAKE_TIMEOUT, upstream.write_all(&req_bytes)).await,
         Ok(Ok(()))
     ) {
         if cmd == 0x01 || cmd == 0x03 {
@@ -218,7 +252,7 @@ async fn handle_client(
 
     // 5. Read upstream reply verbatim and forward to client.
     let (reply_bytes, rep) =
-        match timeout(HANDSHAKE_TIMEOUT, read_socks5_reply(&mut upstream)).await {
+        match proxy_timeout(Duration::from_secs(18), read_socks5_reply(&mut upstream)).await {
             Ok(Ok(v)) => v,
             _ => {
                 if cmd == 0x01 || cmd == 0x03 {
@@ -229,7 +263,7 @@ async fn handle_client(
             }
         };
     let send_ok = matches!(
-        timeout(HANDSHAKE_TIMEOUT, client.write_all(&reply_bytes)).await,
+        proxy_timeout(HANDSHAKE_TIMEOUT, client.write_all(&reply_bytes)).await,
         Ok(Ok(()))
     );
 
@@ -243,6 +277,7 @@ async fn handle_client(
     }
 
     if rep != 0x00 || !send_ok {
+        log::warn!("SOCKS5 proxy CONNECT failed: REP={rep:#04x}, reply delivered={send_ok}");
         let _ = client.shutdown().await;
         return;
     }
@@ -251,7 +286,70 @@ async fn handle_client(
     let mut counted = CountingStream::new(client, traffic_log);
     let _ =
         copy_bidirectional_with_sizes(&mut counted, &mut upstream, RELAY_BUF_SIZE, RELAY_BUF_SIZE)
+            .await
+            .inspect_err(|e| log::warn!("Local proxy relay failed: {e}"));
+}
+
+async fn relay_http(mut client: TcpStream, port: u16, log: TrafficLog) {
+    let Ok(Ok(request)) = proxy_timeout(
+        HANDSHAKE_TIMEOUT,
+        fluxway_masque::http_proxy::read_request(&mut client),
+    )
+    .await
+    else {
+        let _ = client
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
             .await;
+        return;
+    };
+    let target = format!("{}:{}", request.host, request.port);
+    let connect = async {
+        let mut upstream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        upstream.set_nodelay(true)?;
+        upstream.write_all(&request.raw).await?;
+        Ok::<_, io::Error>(upstream)
+    };
+    let Ok(Ok(mut upstream)) = proxy_timeout(CONNECT_TIMEOUT, connect).await else {
+        log.record(target, TrafficStatus::Error);
+        let _ = client
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+    let is_connect = request.raw.starts_with(b"CONNECT ");
+    drop(request);
+    if is_connect {
+        // Record the embedded CONNECT result immediately, even for long-lived streams.
+        let mut prefix = [0; 12];
+        if !matches!(
+            proxy_timeout(Duration::from_secs(18), upstream.read_exact(&mut prefix)).await,
+            Ok(Ok(_))
+        ) {
+            log.record(target, TrafficStatus::Error);
+            let _ = client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+        log.record(
+            target,
+            if &prefix == b"HTTP/1.1 200" {
+                TrafficStatus::Tunnel
+            } else {
+                TrafficStatus::Error
+            },
+        );
+        if client.write_all(&prefix).await.is_err() {
+            return;
+        }
+    } else {
+        log.record(target, TrafficStatus::Tunnel);
+    }
+    let mut counted = CountingStream::new(client, log);
+    let _ =
+        copy_bidirectional_with_sizes(&mut counted, &mut upstream, RELAY_BUF_SIZE, RELAY_BUF_SIZE)
+            .await
+            .inspect_err(|e| log::warn!("Local proxy relay failed: {e}"));
 }
 
 /// Thin zero-allocation wrapper around the client `TcpStream` that records exact
@@ -417,4 +515,42 @@ async fn read_socks5_reply(stream: &mut TcpStream) -> io::Result<(Vec<u8>, u8)> 
     }
 
     Ok((raw, rep))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn logged_connect_relays_header_and_early_bytes() -> io::Result<()> {
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut browser = TcpStream::connect(listener.local_addr()?).await?;
+        let (client, _) = listener.accept().await?;
+        let log = TrafficLog::new();
+        let port = Arc::new(AtomicU16::new(backend.local_addr()?.port()));
+        let relay = tokio::spawn(handle_client(client, port, log.clone()));
+        timeout(Duration::from_secs(3), async {
+            let request = b"CONNECT echo.test:443 HTTP/1.1\r\n\r\nearly";
+            browser.write_all(request).await?;
+            let (mut engine, _) = backend.accept().await?;
+            let mut data = vec![0; request.len() - 5];
+            engine.read_exact(&mut data).await?;
+            assert_eq!(data, &request[..request.len() - 5]);
+            let response = b"HTTP/1.1 200 Connection Established\r\n\r\nreply";
+            engine.write_all(response).await?;
+            let mut early = [0; 5];
+            engine.read_exact(&mut early).await?;
+            assert_eq!(&early, b"early");
+            data.resize(response.len(), 0);
+            browser.read_exact(&mut data).await?;
+            assert_eq!(data, response);
+            drop(engine);
+            drop(browser);
+            relay.await.unwrap();
+            assert_eq!(log.snapshot(false)[0].target, "echo.test:443");
+            Ok::<_, io::Error>(())
+        })
+        .await?
+    }
 }

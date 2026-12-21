@@ -7,12 +7,12 @@ use windows_sys::Win32::NetworkManagement::IpHelper::NotifyAddrChange;
 
 use crate::core::diagnostics::copy_diagnostics_to_clipboard;
 use crate::core::logger::Logger;
+use crate::core::masque::{MasqueManager, MasqueStartOptions};
 use crate::core::paths::AppPaths;
 use crate::core::settings::{
     ActiveProtocol, ProtocolMode, RoutingMode, Settings, IDENTITY_REGEN_COOLDOWN_SECS,
 };
 use crate::core::state::{AppSnapshot, TelemetrySnapshot, TrayIconColor, TunnelStatus};
-use crate::core::masque::{MasqueManager, MasqueStartOptions};
 use crate::network::connectivity::{is_network_ready, probe_socks5_health, wait_for_network};
 use crate::network::pac_server::PacServer;
 use crate::network::ports::allocate_port;
@@ -24,8 +24,77 @@ use crate::win32::proxy::{apply_system_pac, cleanup_pac_if_owned, is_manual_prox
 use crate::win32::util::unix_now_secs;
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
-const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const PROXY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+const VERIFY_BACKOFF: Duration = Duration::from_secs(2);
+const VERIFY_LIMIT: u32 = 3;
+const SLOW_H3_MS: u32 = 1_000;
+
+#[derive(Debug, PartialEq)]
+enum PathDecision {
+    Ready(u32),
+    Fallback(String),
+    Restart(String),
+}
+
+// Keep slow successful CONNECTs separate from outright failures. The callback
+// receives the backoff flag and returns None if this generation was cancelled.
+fn verify_path(
+    protocol: ActiveProtocol,
+    mut warmup: bool,
+    mut probe: impl FnMut(bool) -> Option<Result<(u32, Option<u32>), String>>,
+) -> Option<PathDecision> {
+    let mut failures = 0;
+    let mut slow = 0;
+    let mut retry = false;
+    loop {
+        match probe(retry)? {
+            Ok((ms, quic_ms)) => {
+                let warming = std::mem::take(&mut warmup);
+                let recovered = failures > 0;
+                failures = 0;
+                if protocol == ActiveProtocol::Http3
+                    && ms.max(quic_ms.unwrap_or_default()) > SLOW_H3_MS
+                {
+                    slow += 1;
+                    log::warn!("Slow H3 path {slow}/{VERIFY_LIMIT}: CONNECT {ms} ms, QUIC RTT (ms) {quic_ms:?}");
+                    if slow == VERIFY_LIMIT {
+                        return Some(PathDecision::Fallback(format!(
+                            "{slow} consecutive H3 probes above {SLOW_H3_MS} ms (CONNECT {ms} ms, QUIC ms {quic_ms:?})"
+                        )));
+                    }
+                    // A late success breaks a failure streak. Don't make a
+                    // usable path wait forever on alternating timeouts and delays.
+                    if recovered && !warming {
+                        return Some(PathDecision::Ready(ms));
+                    }
+                    retry = true;
+                } else if warming {
+                    retry = false;
+                } else {
+                    return Some(PathDecision::Ready(ms));
+                }
+            }
+            Err(error) => {
+                slow = 0;
+                failures += 1;
+                log::warn!(
+                    "{} MASQUE path verification failed {failures}/{VERIFY_LIMIT}: {error}",
+                    protocol.short_label()
+                );
+                if failures == VERIFY_LIMIT {
+                    return Some(if protocol == ActiveProtocol::Http3 {
+                        PathDecision::Fallback(error)
+                    } else {
+                        PathDecision::Restart(error)
+                    });
+                }
+                retry = true;
+            }
+        }
+    }
+}
 
 pub type StateListener = Arc<dyn Fn(TrayIconColor, String) + Send + Sync>;
 
@@ -218,7 +287,7 @@ impl Controller {
                         Some(protocol) => TunnelStatus::Connected {
                             protocol,
                             fallback: protocol == ActiveProtocol::Http2
-                                && g.settings.protocol_mode == ProtocolMode::Auto,
+                                && g.settings.protocol_mode != ProtocolMode::Http2,
                         },
                         None => TunnelStatus::Reconnecting { attempt: 1 },
                     }
@@ -285,6 +354,9 @@ impl Controller {
     }
 
     fn set_status(&self, status: TunnelStatus) {
+        if let TunnelStatus::Error(reason) = &status {
+            self.logger.error(&format!("Tunnel error: {reason}"));
+        }
         if let Ok(mut g) = self.inner.lock() {
             g.status = status;
         }
@@ -314,7 +386,9 @@ impl Controller {
             })
         {
             if !self.is_connect_cancelled(gen) {
-                self.set_status(TunnelStatus::Error(format!("Cannot start tunnel worker: {error}")));
+                self.set_status(TunnelStatus::Error(format!(
+                    "Cannot start tunnel worker: {error}"
+                )));
             }
         }
     }
@@ -343,7 +417,8 @@ impl Controller {
 
         if !self.paths.config_json().exists() {
             self.set_status(TunnelStatus::RegisteringWarp);
-            if let Err(e) = MasqueManager::register_warp_identity(&self.paths, &self.logger, false) {
+            if let Err(e) = MasqueManager::register_warp_identity(&self.paths, &self.logger, false)
+            {
                 self.logger.error(&format!("WARP registration failed: {e}"));
                 self.set_status(TunnelStatus::Error(e));
                 return;
@@ -459,50 +534,74 @@ impl Controller {
         // Keep network waits outside the UI mutex. Publish only a verified generation.
         let mut candidate = MasqueManager::new();
         let auto = settings.protocol_mode == ProtocolMode::Auto && !fallback;
-        let mut attempt = 0;
+        let mut requested = protocol;
+        let mut attempts = 0;
         let (actual, rtt) = loop {
             if self.is_connect_cancelled(generation) {
                 return Err("Connection cancelled".into());
             }
-            let force_h2 = auto && attempt == 2;
-            let result = candidate
-                .start(MasqueStartOptions {
-                    auto: auto && !force_h2,
-                    congestion: settings.congestion_control,
-                    paths: &self.paths,
-                    public_socks_port: masque_port,
-                    protocol: if force_h2 {
-                        ActiveProtocol::Http2
-                    } else {
-                        protocol
-                    },
-                    multiplex: settings.multiplex,
-                    ipv6_enabled: settings.ipv6_enabled,
-                    custom_endpoint: &settings.custom_endpoint,
-                    logger: &self.logger,
-                })
-                .and_then(|active| {
-                    probe_socks5_health(masque_port, HEALTH_PROBE_TIMEOUT)?;
-                    let warm = probe_socks5_health(masque_port, HEALTH_PROBE_TIMEOUT)?;
-                    if candidate.protocol() != Some(active) {
-                        return Err("Tunnel closed during verification".into());
-                    }
-                    Ok((active, warm))
-                });
-            match result {
-                Ok(pair) => break pair,
+            let active = match candidate.start(MasqueStartOptions {
+                auto: auto && requested == ActiveProtocol::Http3,
+                congestion: settings.congestion_control,
+                paths: &self.paths,
+                public_socks_port: masque_port,
+                protocol: requested,
+                multiplex: settings.multiplex,
+                ipv6_enabled: settings.ipv6_enabled,
+                custom_endpoint: &settings.custom_endpoint,
+                logger: &self.logger,
+            }) {
+                Ok(active) => active,
                 Err(error) => {
                     candidate.stop();
-                    if self.is_connect_cancelled(generation) {
-                        return Err("Connection cancelled".into());
+                    attempts += 1;
+                    if attempts >= VERIFY_LIMIT {
+                        if requested == ActiveProtocol::Http2 {
+                            return Err(format!("MASQUE start failed: {error}"));
+                        }
+                        self.logger
+                            .warn(&format!("H3 -> H2 fallback after start failures: {error}"));
+                        requested = ActiveProtocol::Http2;
+                        attempts = 0;
+                    } else {
+                        self.logger.warn(&format!("Retrying MASQUE start after attempt {attempts}/{VERIFY_LIMIT}: {error}"));
+                        thread::sleep(VERIFY_BACKOFF);
                     }
-                    if attempt >= if auto { 2 } else { 1 } {
-                        return Err(format!("MASQUE path verification failed: {error}"));
-                    }
-                    attempt += 1;
-                    self.logger.warn(&format!("Retrying MASQUE path ({error})"));
-                    thread::sleep(Duration::from_millis(300));
+                    continue;
                 }
+            };
+            if active != requested {
+                self.logger
+                    .warn("H3 -> H2 fallback during MASQUE handshake");
+            }
+            // Retry on the same live engine. Rebuilding it on a transient
+            // YouTube timeout would discard the established CONNECT-IP path.
+            let decision = verify_path(active, true, |retry| {
+                self.path_probe(generation, masque_port, retry)
+                    .map(|result| {
+                        result.and_then(|ms| {
+                            if candidate.protocol() == Some(active) {
+                                Ok((ms, candidate.quic_rtt_ms()))
+                            } else {
+                                Err("Tunnel changed during verification".into())
+                            }
+                        })
+                    })
+            });
+            match decision {
+                Some(PathDecision::Ready(ms)) => break (active, ms),
+                Some(PathDecision::Fallback(error)) => {
+                    self.logger.warn(&format!(
+                        "H3 -> H2 fallback during path verification: {error}"
+                    ));
+                    candidate.stop();
+                    requested = ActiveProtocol::Http2;
+                    attempts = 0;
+                }
+                Some(PathDecision::Restart(error)) => {
+                    return Err(format!("MASQUE path verification failed: {error}"));
+                }
+                None => return Err("Connection cancelled".into()),
             }
         };
         let mut g = self
@@ -541,9 +640,10 @@ impl Controller {
         };
 
         g.socks_port = socks_port;
+        self.logger.info(&format!("Verified {} path in {rtt} ms; local SOCKS5/HTTP=127.0.0.1:{socks_port}, engine={masque_port}, PAC={}",actual.short_label(),g.pac_port));
         g.active_protocol = actual;
         g.fallback_active = fallback
-            || (actual == ActiveProtocol::Http2 && settings.protocol_mode == ProtocolMode::Auto);
+            || (actual == ActiveProtocol::Http2 && settings.protocol_mode != ProtocolMode::Http2);
         g.last_io = None;
         g.telemetry.down_bytes_per_sec = 0.0;
         g.telemetry.up_bytes_per_sec = 0.0;
@@ -983,7 +1083,8 @@ impl Controller {
             if let Ok(mut g) = self.inner.lock() {
                 g.test_running = false;
             }
-            self.logger.error(&format!("Cannot start speed test: {error}"));
+            self.logger
+                .error(&format!("Cannot start speed test: {error}"));
             self.notify_listener();
             return false;
         }
@@ -1038,8 +1139,11 @@ impl Controller {
     }
 
     pub fn shutdown(&self) {
-        self.shutdown_flag.store(true, Ordering::Release);
-        self.disconnect();
+        if !self.shutdown_flag.swap(true, Ordering::AcqRel) {
+            self.logger.info("Fluxway shutting down");
+            self.disconnect();
+            self.logger.flush_file();
+        }
     }
 
     fn spawn_watchdog(ctrl: Arc<Self>) {
@@ -1065,12 +1169,19 @@ impl Controller {
                         continue;
                     }
                     if let Some(active) = _g.masque.protocol() {
+                        if active == ActiveProtocol::Http2
+                            && _g.active_protocol == ActiveProtocol::Http3
+                        {
+                            ctrl.logger
+                                .warn("H3 -> H2 fallback during embedded reconnect");
+                        }
                         _g.active_protocol = active;
                         _g.fallback_active = active == ActiveProtocol::Http2
-                            && _g.settings.protocol_mode == ProtocolMode::Auto;
+                            && _g.settings.protocol_mode != ProtocolMode::Http2;
                     }
                     let should_check = _g.should_stay_connected && _g.status.is_connected();
                     let generation = _g.connect_generation;
+                    let protocol = _g.active_protocol;
                     let fallback_port = _g.socks_port;
                     drop(_g);
 
@@ -1086,27 +1197,99 @@ impl Controller {
                         fallback_port
                     };
 
-                    match probe_socks5_health(probe_port, HEALTH_PROBE_TIMEOUT) {
-                        Ok(rtt_ms) => {
-                            if let Ok(mut g) = ctrl.inner.lock() {
-                                if g.connect_generation != generation || !g.status.is_connected() {
-                                    continue;
-                                }
-                                g.consecutive_failures = 0;
-                                g.telemetry.latency_ms = Some(rtt_ms);
+                    let decision = verify_path(protocol, false, |retry| {
+                        if retry && !ctrl.watchdog_current(generation, protocol, probe_port) {
+                            return None;
+                        }
+                        let result = ctrl.path_probe(generation, probe_port, retry)?;
+                        if !ctrl.watchdog_current(generation, protocol, probe_port) {
+                            return None;
+                        }
+                        let ms = match result {
+                            Ok(ms) => ms,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        {
+                            let mut g = ctrl.inner.lock().ok()?;
+                            if g.connect_generation != generation || !g.status.is_connected() {
+                                return None;
                             }
+                            g.consecutive_failures = 0;
+                            g.telemetry.latency_ms = Some(ms);
+                            let quic_ms = g.masque.quic_rtt_ms();
+                            drop(g);
                             ctrl.notify_listener();
+                            Some(Ok((ms, quic_ms)))
                         }
-                        Err(err) => {
-                            ctrl.handle_watchdog_failure(generation, &err);
+                    });
+                    match decision {
+                        Some(PathDecision::Fallback(reason)) => {
+                            ctrl.fallback_to_h2(generation, &reason)
                         }
+                        Some(PathDecision::Restart(reason)) => {
+                            ctrl.handle_watchdog_failure(generation, &reason)
+                        }
+                        _ => {}
                     }
                 }
             });
     }
 
+    fn path_probe(&self, generation: u64, port: u16, retry: bool) -> Option<Result<u32, String>> {
+        if retry {
+            self.logger.info(&format!(
+                "Retrying path probe in {}s on port {port}",
+                VERIFY_BACKOFF.as_secs()
+            ));
+            thread::sleep(VERIFY_BACKOFF);
+        }
+        if self.is_connect_cancelled(generation) {
+            return None;
+        }
+        Some(probe_socks5_health(port, HEALTH_PROBE_TIMEOUT))
+    }
+
+    fn watchdog_current(&self, generation: u64, protocol: ActiveProtocol, port: u16) -> bool {
+        self.inner.lock().is_ok_and(|g| {
+            g.connect_generation == generation
+                && g.should_stay_connected
+                && g.status.is_connected()
+                && g.masque.protocol().unwrap_or(g.active_protocol) == protocol
+                && self.internal_socks_port.load(Ordering::Acquire) == port
+        })
+    }
+
+    fn fallback_to_h2(&self, generation: u64, reason: &str) {
+        let Ok(mut g) = self.inner.lock() else { return };
+        if g.connect_generation != generation
+            || !g.should_stay_connected
+            || !g.status.is_connected()
+            || g.masque.protocol() == Some(ActiveProtocol::Http2)
+        {
+            return;
+        }
+        let settings = g.settings.clone();
+        self.logger
+            .warn(&format!("Watchdog H3 -> H2 fallback: {reason}"));
+        g.status = TunnelStatus::Reconnecting { attempt: 1 };
+        let result = self.try_start_pipeline(g, ActiveProtocol::Http2, true, &settings);
+        if self.is_connect_cancelled(generation) {
+            return;
+        }
+        match result {
+            Ok(()) => self.report_connected(),
+            Err(e) => {
+                self.stop_pipeline_if_current(Some(generation));
+                self.logger.error(&format!("H2 fallback failed: {e}"));
+                if !self.is_connect_cancelled(generation) {
+                    self.set_status(TunnelStatus::Error(e));
+                }
+            }
+        }
+    }
+
     fn handle_watchdog_failure(&self, generation: u64, err: &str) {
-        let (failures, proto, settings) = {
+        let (failures, settings) = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
@@ -1117,47 +1300,16 @@ impl Controller {
                 return;
             }
             g.consecutive_failures = g.consecutive_failures.saturating_add(1);
-            (
-                g.consecutive_failures,
-                g.active_protocol,
-                g.settings.clone(),
-            )
+            (g.consecutive_failures, g.settings.clone())
         };
 
-        self.logger
-            .warn(&format!("Watchdog probe failed (#{failures}): {err}"));
-
-        // Step 2: Auto mode falls back from HTTP/3 to HTTP/2 after 2 consecutive failures.
-        if settings.protocol_mode == ProtocolMode::Auto
-            && proto == ActiveProtocol::Http3
-            && failures >= 2
-        {
-            self.logger
-                .warn("Switching HTTP/3 -> HTTP/2 fallback due to repeated failures.");
-            self.set_status(TunnelStatus::Reconnecting { attempt: failures });
-            if let Err(e) = self.start_pipeline(ActiveProtocol::Http2, true, &settings) {
-                self.logger
-                    .error(&format!("H2 fallback restart failed: {e}"));
-                return;
-            }
-            if let Ok(mut g) = self.inner.lock() {
-                g.consecutive_failures = 0;
-            }
-            self.set_status(TunnelStatus::Connected {
-                protocol: ActiveProtocol::Http2,
-                fallback: true,
-            });
-            return;
-        }
-
-        // Step 1: First failure restarts engine on current protocol.
-        if failures == 1 {
+        self.logger.warn(&format!(
+            "Watchdog verification failed after {VERIFY_LIMIT} probes (round {failures}): {err}"
+        ));
+        // Preserve the identity cooldown, counting exhausted verification rounds.
+        if failures < 3 {
             self.refresh_tunnel("watchdog_restart");
-            return;
-        }
-
-        // Step 3: Persistent failure -> silent WARP identity regeneration with 45-min cooldown.
-        if failures >= 3 {
+        } else {
             let now = unix_now_secs();
             let elapsed = now.saturating_sub(settings.last_identity_regen_epoch);
             if elapsed >= IDENTITY_REGEN_COOLDOWN_SECS {
@@ -1222,6 +1374,72 @@ impl Controller {
 mod latency_tests {
     use super::*;
     use crate::network::speed_test::TestVerdict;
+
+    #[test]
+    fn probe_allows_congested_connections() {
+        assert!(HEALTH_PROBE_TIMEOUT >= Duration::from_secs(12));
+    }
+
+    #[test]
+    fn timeout_streaks_retry_before_fallback() {
+        use ActiveProtocol::*;
+        let timeout = || Err("SOCKS5 CONNECT read: os error 10060".to_string());
+        for warmup in [true, false] {
+            let mut waits = Vec::new();
+            let decision = verify_path(Http3, warmup, |wait| {
+                waits.push(wait);
+                Some(timeout())
+            });
+            assert_eq!(waits, [false, true, true]);
+            assert!(matches!(decision, Some(PathDecision::Fallback(_))));
+        }
+        let mut probes = [
+            timeout(),
+            timeout(),
+            Ok((91, None)),
+            timeout(),
+            timeout(),
+            Ok((70, None)),
+        ]
+        .into_iter();
+        assert_eq!(
+            verify_path(Http3, true, |_| probes.next()),
+            Some(PathDecision::Ready(70))
+        );
+        assert!(matches!(
+            verify_path(Http2, false, |_| Some(timeout())),
+            Some(PathDecision::Restart(_))
+        ));
+        assert_eq!(verify_path(Http3, false, |_| None), None);
+    }
+
+    #[test]
+    fn slow_h3_requires_three_consecutive_samples() {
+        use ActiveProtocol::*;
+        let mut high_rtt = [1100, 1500, 1300].into_iter();
+        assert!(matches!(
+            verify_path(Http3, false, |_| high_rtt
+                .next()
+                .map(|rtt| Ok((90, Some(rtt))))),
+            Some(PathDecision::Fallback(_))
+        ));
+        let mut samples = [2001, 1001, 1000].into_iter();
+        assert_eq!(
+            verify_path(Http3, false, |_| samples.next().map(|ms| Ok((ms, None)))),
+            Some(PathDecision::Ready(1000))
+        );
+        for warmup in [true, false] {
+            let mut samples = [2001, 1001, 1500].into_iter();
+            assert!(matches!(
+                verify_path(Http3, warmup, |_| samples.next().map(|ms| Ok((ms, None)))),
+                Some(PathDecision::Fallback(_))
+            ));
+        }
+        assert_eq!(
+            verify_path(Http2, false, |_| Some(Ok((2000, None)))),
+            Some(PathDecision::Ready(2000))
+        );
+    }
 
     fn benchmark() -> TunnelTestResult {
         TunnelTestResult {

@@ -7,7 +7,7 @@ use crate::win32::util::unix_now_secs;
 const LATENCY_URL: &str = "https://www.youtube.com/generate_204";
 // 8 MiB real CDN stream payload for accurate sustained 4K throughput measurement.
 const SPEED_URL_BASE: &str = "https://speed.cloudflare.com/__down?bytes=8388608";
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Fluxway/0.3.0";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Fluxway/0.3.1";
 const READ_BUF_SIZE: usize = 128 * 1024;
 const WARMUP_DISCARD_BYTES: u64 = 512 * 1024;
 

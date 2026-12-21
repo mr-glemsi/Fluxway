@@ -19,7 +19,7 @@ use crate::win32::file_dialog::save_txt_dialog;
 use crate::win32::locale::normalize_language_code;
 use crate::win32::popup::{
     bring_window_to_front_by_title, compute_mini_popup_rect, configure_mini_popup_window,
-    current_popup_generation, record_popup_closed, unsubclass_mini_popup,
+    current_popup_generation, record_popup_closed, unsubclass_mini_popup, POPUP_WIDTH, POPUP_HEIGHT,
 };
 use crate::win32::util::{local_filename_stamp, trim_process_working_set, unix_now_secs};
 
@@ -145,8 +145,15 @@ pub fn toggle_mini_popup(controller: Arc<Controller>, updater: Arc<Updater>, exp
         });
     }
 
+    popup.on_copy_error(|text| {
+        let _ = copy_text_to_clipboard(text.as_str());
+    });
+
     // Position before show so frame 0 opens at bottom-right above the taskbar (never top-left).
-    let (init_x, init_y, _, _) = compute_mini_popup_rect(290.0, 210.0);
+    popup
+        .window()
+        .set_size(slint::LogicalSize::new(POPUP_WIDTH, POPUP_HEIGHT));
+    let (init_x, init_y, _, _) = compute_mini_popup_rect(POPUP_WIDTH, POPUP_HEIGHT);
     popup
         .window()
         .set_position(slint::PhysicalPosition::new(init_x, init_y));
@@ -157,7 +164,7 @@ pub fn toggle_mini_popup(controller: Arc<Controller>, updater: Arc<Updater>, exp
         let _ = slint::invoke_from_event_loop(drop_mini_popup);
     });
     let hwnd =
-        configure_mini_popup_window(MINI_POPUP_TITLE, 290.0, 210.0, Arc::clone(&on_deactivate))
+        configure_mini_popup_window(MINI_POPUP_TITLE, Arc::clone(&on_deactivate))
             .unwrap_or(0);
 
     let setup_timer = Timer::default();
@@ -167,8 +174,7 @@ pub fn toggle_mini_popup(controller: Arc<Controller>, updater: Arc<Updater>, exp
         setup_timer.start(TimerMode::Repeated, Duration::from_millis(15), move || {
             let mut count = retries.borrow_mut();
             *count += 1;
-            let found =
-                configure_mini_popup_window(MINI_POPUP_TITLE, 290.0, 210.0, Arc::clone(&deact));
+            let found = configure_mini_popup_window(MINI_POPUP_TITLE, Arc::clone(&deact));
             let done = found.is_some() || *count >= 15;
             drop(count);
             if let Some(h) = found {
@@ -553,6 +559,16 @@ fn bind_callbacks(window: &MainWindow, controller: &Arc<Controller>, updater: &A
         });
     }
 
+    {
+        let logger = controller.logger().clone();
+        window.on_open_logs(move || {
+            if let Err(err) = logger.open_folder() {
+                logger.error(&format!("Open log folder failed: {err}"));
+                show_toast(err.to_string());
+            }
+        });
+    }
+
     // Copy masked diagnostics
     {
         let ctrl = Arc::clone(controller);
@@ -729,6 +745,8 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
             w.set_t_warp_cooldown(s.warp_cooldown_hint.into());
             w.set_t_new_warp_id(s.new_warp_id.into());
             w.set_t_mini_log(s.mini_log.into());
+            w.set_t_open_logs(s.open_logs.into());
+            w.set_t_copy_error(s.copy_error.into());
             w.set_t_copy_diag(s.copy_diag.into());
             w.set_t_diag_mask(s.diag_mask_hint.into());
         }
@@ -1121,6 +1139,11 @@ pub fn sync_open_popup(controller: &Arc<Controller>) {
             ),
         };
 
+        p.set_error_text(match &snap.status {
+            TunnelStatus::Error(error) => error.as_str().into(),
+            _ => SharedString::default(),
+        });
+        p.set_copy_error_label(s.copy_error.into());
         p.set_status_kind(kind);
         p.set_is_connected(snap.status.is_connected());
         p.set_is_paused(snap.status.is_paused());

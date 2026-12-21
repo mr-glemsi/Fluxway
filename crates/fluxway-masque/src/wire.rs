@@ -14,9 +14,11 @@ pub async fn connect(
     j: &mut Jobs,
     input: Input,
     out: Output,
+    stats: &Stats,
 ) -> Result<(Protocol, Option<quinn::Endpoint>)> {
     let mut first = None;
     if c.force != Some(Protocol::H2) {
+        log::info!("H3 endpoint {}", SocketAddr::new(c.h3_ip, c.remote_port));
         match timeout(LIMIT, h3(c))
             .await
             .context("H3 timeout")
@@ -24,11 +26,15 @@ pub async fn connect(
         {
             Ok(session) => {
                 let endpoint = session.endpoint.clone();
+                *stats.quic.lock().unwrap() = Some(session.conn.clone());
                 j.spawn(session.run(input, out));
                 return Ok((Protocol::H3, Some(endpoint)));
             }
             Err(e) if c.force.is_some() => return Err(e),
-            Err(e) => first = Some(e),
+            Err(e) => {
+                log::warn!("H3 -> H2 fallback: {e:#}");
+                first = Some(e);
+            }
         }
     }
     timeout(LIMIT, h2_connect(c, j, input, out))
@@ -43,11 +49,12 @@ pub async fn connect(
 }
 
 async fn h2_connect(c: &Config, j: &mut Jobs, input: Input, mut out: Output) -> Result<()> {
-    let tcp = tokio::net::TcpStream::connect((
+    let endpoint = SocketAddr::new(
         c.h2_ip.unwrap_or(Ipv4Addr::new(162, 159, 198, 2).into()),
         c.remote_port,
-    ))
-    .await?;
+    );
+    log::info!("H2 endpoint {endpoint}");
+    let tcp = tokio::net::TcpStream::connect(endpoint).await?;
     tcp.set_nodelay(true)?;
     let tls = tokio_rustls::TlsConnector::from(Arc::new(tls::client(c, b"h2")?))
         .connect(SNI.try_into()?, tcp)
@@ -107,7 +114,7 @@ async fn h2_connect(c: &Config, j: &mut Jobs, input: Input, mut out: Output) -> 
     });
     Ok(())
 }
-fn capsule(b: &mut BytesMut) -> Result<Option<(u64, Bytes)>> {
+pub(super) fn capsule(b: &mut BytesMut) -> Result<Option<(u64, Bytes)>> {
     let Some((kind, a)) = decode_varint(b)? else {
         return Ok(None);
     };
@@ -320,7 +327,7 @@ fn decode_varint(buffer: &[u8]) -> Result<Option<(u64, usize)>, anyhow::Error> {
     Ok(Some((value, length)))
 }
 
-fn encode_varint(value: u64, target: &mut BytesMut) -> Result<(), anyhow::Error> {
+pub(super) fn encode_varint(value: u64, target: &mut BytesMut) -> Result<(), anyhow::Error> {
     let (length, prefix) = match value {
         0..=63 => (1, 0b00),
         64..=16_383 => (2, 0b01),

@@ -54,7 +54,9 @@ impl MultiplexForwarder {
                 result=listener.accept()=>result,
                 Some(_)=connections.join_next(), if !connections.is_empty()=>continue,
                 };
-                let Ok((client, _)) = accepted else {
+                let Ok((client, _)) =
+                    accepted.inspect_err(|e| log::warn!("Multiplex proxy accept failed: {e}"))
+                else {
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
@@ -98,9 +100,13 @@ async fn relay_connection(mut client: TcpStream, backends: &[u16], rr: &AtomicUs
     for offset in 0..backends.len() {
         let port = backends[(start_idx + offset) % backends.len()];
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        if let Ok(Ok(stream)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-            upstream_opt = Some(stream);
-            break;
+        match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                upstream_opt = Some(stream);
+                break;
+            }
+            Ok(Err(e)) => log::warn!("Proxy backend {addr} connection failed: {e}"),
+            Err(_) => log::warn!("Proxy backend {addr} connect timeout"),
         }
     }
 
@@ -113,5 +119,6 @@ async fn relay_connection(mut client: TcpStream, backends: &[u16], rr: &AtomicUs
     let _ = upstream.set_nodelay(true);
     let _ =
         copy_bidirectional_with_sizes(&mut client, &mut upstream, RELAY_BUF_SIZE, RELAY_BUF_SIZE)
-            .await;
+            .await
+            .inspect_err(|e| log::warn!("Proxy backend relay failed: {e}"));
 }

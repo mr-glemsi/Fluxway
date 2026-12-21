@@ -45,6 +45,8 @@ fn main() {
 
     // Layer 3: panic hook cleans AutoConfigURL if Fluxway panics.
     install_panic_pac_hook(paths.clone());
+    let logger = Logger::new();
+    logger.install_panic_hook();
 
     let settings = Settings::load(&paths.settings_json());
     // Layer 1: startup cleanup if a stale Fluxway AutoConfigURL remains.
@@ -54,7 +56,6 @@ fn main() {
     let start_minimized = settings.start_minimized || is_autostart;
     let should_auto_connect = settings.auto_connect;
 
-    let logger = Logger::new();
     logger.info(&format!(
         "Fluxway v{} starting (mode={:?}, lang={}, autostart={})",
         env!("CARGO_PKG_VERSION"),
@@ -158,4 +159,6 @@ fn main() {
         let _ = t.join();
     }
     controller.shutdown();
+    controller.logger().info("Fluxway shutdown");
+    controller.logger().flush_file();
 }

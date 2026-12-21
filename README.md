@@ -60,7 +60,8 @@ Fluxway is open-source and unsigned, so Windows SmartScreen may warn you on firs
 - Closing the window fully releases the UI and timers from memory while keeping the tunnel running quietly in the system tray
 
 **Direct Bypass & Live Visibility**
-- When the Traffic Log is turned off, your browser connects straight to the embedded SOCKS5 listener with no extra proxy layer in between
+- SOCKS5 and HTTP CONNECT share the same local port. For desktop media players, use `http://127.0.0.1:40000` or substitute the port shown in Fluxway.
+- When the Traffic Log is turned off, your browser connects straight to the embedded local proxy with no extra proxy layer in between
 - Optional **Live Traffic Log** shows active `googlevideo.com` connections without opening browser DevTools, with video-only filtering, copy, and `.txt` export
 - Live upload/download transfer rates are read directly from the built-in tunnel engine while a window is open
 
@@ -103,6 +104,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build-portable.p
 ```
 
 ## Troubleshooting & Issues
+
+Use **Copy Error** in the main window or tray panel to copy a full error message. **Settings → Open Log Folder** opens `%LOCALAPPDATA%\Fluxway\logs` for both installed and portable editions. Fluxway keeps one previous log and rotates the current log at 2 MiB. Review logs for personal details before sharing.
 
 When opening an issue, please attach the output of **Settings → Copy Diagnostics**. Private keys and tokens from `config.json` are automatically masked before copying.
 

@@ -11,12 +11,27 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, FindWindowW, GetCursorPos, GetWindowLongPtrW, GetWindowThreadProcessId,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    GWL_EXSTYLE, GWLP_WNDPROC, HWND_TOPMOST, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
+    GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
     SW_RESTORE, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_NCDESTROY, WNDPROC, WS_EX_APPWINDOW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use crate::win32::util::to_wide;
+
+pub const POPUP_WIDTH: f32 = 290.0;
+pub const POPUP_HEIGHT: f32 = 210.0;
+
+use windows_sys::Win32::UI::{
+    HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+    Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+    WindowsAndMessaging::{
+        IsIconic, GWL_STYLE, MINMAXINFO, SC_MAXIMIZE, SC_SIZE, STYLESTRUCT, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS, WM_GETMINMAXINFO, WM_STYLECHANGING,
+        WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    },
+};
+
+const RESIZE_STYLES: u32 = WS_THICKFRAME | WS_MAXIMIZEBOX;
 
 const VK_ESCAPE: u32 = 0x1B;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -142,13 +157,7 @@ fn work_area_for_cursor() -> Option<RECT> {
             }
         }
         let mut work: RECT = std::mem::zeroed();
-        if SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            (&mut work as *mut RECT).cast(),
-            0,
-        ) != 0
-        {
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) != 0 {
             return Some(work);
         }
     }
@@ -256,8 +265,6 @@ unsafe extern "system" fn popup_subclass_proc(
 /// auto-close subclass (`WA_INACTIVE` + `Esc`).
 pub fn configure_mini_popup_window(
     title: &str,
-    logical_w: f32,
-    logical_h: f32,
     on_deactivate: Arc<dyn Fn() + Send + Sync>,
 ) -> Option<isize> {
     let hwnd = find_owned_window_by_title(title)?;
@@ -265,23 +272,14 @@ pub fn configure_mini_popup_window(
     unsafe {
         // Extended style: topmost, hidden from taskbar & Alt+Tab.
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_ex =
-            (ex_style | (WS_EX_TOPMOST as isize) | (WS_EX_TOOLWINDOW as isize))
-                & !(WS_EX_APPWINDOW as isize);
+        let new_ex = (ex_style | (WS_EX_TOPMOST as isize) | (WS_EX_TOOLWINDOW as isize))
+            & !(WS_EX_APPWINDOW as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
 
         apply_rounded_corners(hwnd);
 
-        let (x, y, phys_w, phys_h) = compute_mini_popup_rect_for_hwnd(Some(hwnd), logical_w, logical_h);
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            phys_w,
-            phys_h,
-            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-        );
+        lock_dimensions(hwnd, true);
+        place_popup(hwnd, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 
         let _ = SetForegroundWindow(hwnd);
 
@@ -302,7 +300,11 @@ pub fn configure_mini_popup_window(
                         on_deactivate,
                     });
                 }
-                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, popup_subclass_proc as *const () as isize);
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_WNDPROC,
+                    popup_subclass_proc as *const () as isize,
+                );
             }
         }
     }
@@ -334,7 +336,219 @@ pub fn bring_window_to_front_by_title(title: &str) {
     if let Some(hwnd) = find_owned_window_by_title(title) {
         unsafe {
             ShowWindow(hwnd, SW_RESTORE);
+            lock_dimensions(hwnd, false);
             SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+// Slint dimensions describe the client area. SetWindowPos requires the outer
+// rectangle, including the title bar on the main window only.
+unsafe fn outer_size(hwnd: HWND, popup: bool) -> (i32, i32) {
+    let dpi = GetDpiForWindow(hwnd).max(1);
+    let scale = dpi as f32 / 96.0;
+    let (w, h) = if popup {
+        (POPUP_WIDTH, POPUP_HEIGHT)
+    } else {
+        (400., 540.)
+    };
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: (w * scale).round() as i32,
+        bottom: (h * scale).round() as i32,
+    };
+    AdjustWindowRectExForDpi(
+        &mut rect,
+        GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
+        0,
+        GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+        dpi,
+    );
+    (rect.right - rect.left, rect.bottom - rect.top)
+}
+
+unsafe extern "system" fn fixed_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    popup: usize,
+) -> LRESULT {
+    match msg {
+        WM_SYSCOMMAND if matches!(wp as u32 & 0xfff0, SC_MAXIMIZE | SC_SIZE) => return 0,
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(fixed_proc), id);
+        }
+        _ => {}
+    }
+    let result = DefSubclassProc(hwnd, msg, wp, lp);
+    // These messages carry writable Win32 structures valid until we return.
+    match msg {
+        WM_STYLECHANGING if wp as i32 == GWL_STYLE => {
+            (*(lp as *mut STYLESTRUCT)).styleNew &= !RESIZE_STYLES;
+        }
+        WM_WINDOWPOSCHANGING if IsIconic(hwnd) == 0 => {
+            let pos = &mut *(lp as *mut WINDOWPOS);
+            if pos.flags & SWP_NOSIZE == 0 {
+                (pos.cx, pos.cy) = outer_size(hwnd, popup != 0);
+            }
+        }
+        // Utilities can skip WM_WINDOWPOSCHANGING with SWP_NOSENDCHANGING.
+        // Repair the final geometry and guard against nested SetWindowPos messages.
+        WM_WINDOWPOSCHANGED if IsIconic(hwnd) == 0 => {
+            let pos = &*(lp as *const WINDOWPOS);
+            if pos.flags & SWP_NOSIZE == 0 {
+                let (w, h) = outer_size(hwnd, popup != 0);
+                thread_local! { static REPAIRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+                if (pos.cx, pos.cy) != (w, h) && !REPAIRING.replace(true) {
+                    if popup != 0 {
+                        place_popup(hwnd, SWP_NOACTIVATE | SWP_NOZORDER);
+                    } else {
+                        SetWindowPos(
+                            hwnd,
+                            ptr::null_mut(),
+                            0,
+                            0,
+                            w,
+                            h,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    REPAIRING.set(false);
+                }
+            }
+        }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lp as *mut MINMAXINFO);
+            let (x, y) = outer_size(hwnd, popup != 0);
+            info.ptMinTrackSize = POINT { x, y };
+            info.ptMaxTrackSize = POINT { x, y };
+        }
+        _ => {}
+    }
+    result
+}
+
+unsafe fn lock_dimensions(hwnd: HWND, popup: bool) {
+    if SetWindowSubclass(hwnd, Some(fixed_proc), 1, popup as usize) == 0 {
+        log::error!("Failed to install fixed-size window subclass (popup={popup})");
+    }
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(RESIZE_STYLES as isize));
+    if !popup {
+        let (w, h) = outer_size(hwnd, false);
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            0,
+            0,
+            w,
+            h,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+unsafe fn place_popup(hwnd: HWND, flags: u32) {
+    let (x, y, _, _) = compute_mini_popup_rect_for_hwnd(Some(hwnd), POPUP_WIDTH, POPUP_HEIGHT);
+    let (w, h) = outer_size(hwnd, true);
+    SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, flags);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    #[test]
+    fn native_windows_reject_resize_and_maximize() {
+        unsafe {
+            for (popup, style, width, height) in [
+                (false, WS_OVERLAPPEDWINDOW, 400, 540),
+                (true, WS_POPUP | WS_THICKFRAME | WS_MAXIMIZEBOX, 290, 210),
+            ] {
+                let hwnd = CreateWindowExW(
+                    0,
+                    to_wide("STATIC").as_ptr(),
+                    ptr::null(),
+                    style,
+                    0,
+                    0,
+                    820,
+                    750,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                );
+                assert!(!hwnd.is_null());
+                for pass in 0..2 {
+                    if popup && pass == 1 {
+                        // Simulate an external utility bypassing WM_WINDOWPOSCHANGING.
+                        SetWindowPos(
+                            hwnd,
+                            ptr::null_mut(),
+                            2,
+                            3,
+                            801,
+                            701,
+                            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
+                        );
+                    }
+                    lock_dimensions(hwnd, popup);
+                    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED;
+                    if popup {
+                        place_popup(hwnd, flags);
+                    }
+                    // Winit may request the original frame flags again on show.
+                    let original = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, original | RESIZE_STYLES as isize);
+                    let actual = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                    assert_eq!(actual & (WS_THICKFRAME | WS_MAXIMIZEBOX), 0);
+                    let mut constraints: MINMAXINFO = std::mem::zeroed();
+                    SendMessageW(
+                        hwnd,
+                        WM_GETMINMAXINFO,
+                        0,
+                        &mut constraints as *mut _ as isize,
+                    );
+                    assert_eq!(constraints.ptMinTrackSize.x, constraints.ptMaxTrackSize.x);
+                    assert_eq!(constraints.ptMinTrackSize.y, constraints.ptMaxTrackSize.y);
+                    SendMessageW(hwnd, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
+                    assert_eq!(IsZoomed(hwnd), 0);
+                    SetWindowPos(hwnd, ptr::null_mut(), 0, 0, 977, 811, SWP_NOMOVE | flags);
+                    let mut r: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut r);
+                    let scale = get_dpi_scale(Some(hwnd));
+                    assert_eq!(
+                        (r.right, r.bottom),
+                        (
+                            (width as f32 * scale).round() as i32,
+                            (height as f32 * scale).round() as i32
+                        )
+                    );
+                    SetWindowPos(
+                        hwnd,
+                        ptr::null_mut(),
+                        0,
+                        0,
+                        917,
+                        705,
+                        SWP_NOMOVE | SWP_NOSENDCHANGING | flags,
+                    );
+                    let mut forced: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut forced);
+                    assert_eq!((forced.right, forced.bottom), (r.right, r.bottom));
+                    if popup {
+                        GetWindowRect(hwnd, &mut r);
+                        let (x, y, _, _) = compute_mini_popup_rect_for_hwnd(Some(hwnd), 290., 210.);
+                        assert_eq!((r.left, r.top), (x, y));
+                    }
+                }
+                DestroyWindow(hwnd);
+            }
         }
     }
 }

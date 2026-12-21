@@ -1,6 +1,6 @@
 [package]
 name = "fluxway"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 authors = ["mr-glemsi"]
 description = "Ultra-lightweight YouTube CDN & MASQUE tunnel manager for Windows 11"
@@ -13,6 +13,7 @@ default-members = [".", "crates/fluxway-masque"]
 resolver = "2"
 
 [dependencies]
+log = "0.4"
 ring = "0.17"
 time = { version = "0.3", features = ["formatting"] }
 p256 = { version = "0.13", default-features = false, features = ["pkcs8","alloc","arithmetic"] }
@@ -40,6 +41,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinInet",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
     "Win32_UI_Controls_Dialogs",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",

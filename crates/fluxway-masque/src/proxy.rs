@@ -77,9 +77,93 @@ enum Target {
     Ip(IpAddress),
     Name(String),
 }
-async fn negotiate(mut s: TcpStream) -> Result<(TcpStream, Target, u16)> {
-    ensure!(s.read_u8().await? == 5, "SOCKS version");
+enum LocalProtocol {
+    Socks,
+    Connect,
+    Http(Bytes),
+}
+
+struct Client {
+    stream: TcpStream,
+    protocol: LocalProtocol,
+}
+
+impl Client {
+    fn fail(&self, code: u8, reason: &str) {
+        let protocol = if matches!(self.protocol, LocalProtocol::Socks) {
+            "SOCKS5"
+        } else {
+            "HTTP"
+        };
+        log::warn!("{protocol} proxy connection failed: {reason} (REP={code:#04x})");
+        match self.protocol {
+            LocalProtocol::Socks => {
+                let _ = self.stream.try_write(&reply(code));
+            }
+            _ => {
+                let _ = self
+                    .stream
+                    .try_write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+            }
+        }
+    }
+
+    fn success(&self) -> &'static [u8] {
+        match self.protocol {
+            LocalProtocol::Socks => &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            LocalProtocol::Connect => b"HTTP/1.1 200 Connection Established\r\n\r\n",
+            LocalProtocol::Http(_) => &[],
+        }
+    }
+
+    fn read_payload(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let LocalProtocol::Http(request) = &mut self.protocol {
+            // Connection: close asks the origin to finish the response. Sending
+            // FIN here would start Flow's 30-second half-close timer mid-download.
+            if request.is_empty() {
+                return match self.stream.try_read(&mut [0; 1]) {
+                    Ok(0) => Ok(0),
+                    Ok(_) => Err(ErrorKind::InvalidData.into()),
+                    Err(error) => Err(error),
+                };
+            }
+            let n = buf.len().min(request.len());
+            buf[..n].copy_from_slice(&request.split_to(n));
+            return Ok(n);
+        }
+        self.stream.try_read(buf)
+    }
+}
+
+async fn negotiate(mut s: TcpStream) -> Result<(Client, Target, u16)> {
     s.set_nodelay(true)?;
+    if !http_proxy::is_socks5(&s).await? {
+        let request = match http_proxy::read_request(&mut s).await {
+            Ok(request) => request,
+            Err(err) => {
+                s.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    .await?;
+                return Err(err);
+            }
+        };
+        let target = match request.host.parse::<IpAddr>() {
+            Ok(ip) => Target::Ip(ip.into()),
+            Err(_) => Target::Name(request.host),
+        };
+        let protocol = match request.forward {
+            Some(bytes) => LocalProtocol::Http(bytes.into()),
+            None => LocalProtocol::Connect,
+        };
+        return Ok((
+            Client {
+                stream: s,
+                protocol,
+            },
+            target,
+            request.port,
+        ));
+    }
+    ensure!(s.read_u8().await? == 5, "SOCKS version");
     let mut methods = vec![0; s.read_u8().await? as usize];
     s.read_exact(&mut methods).await?;
     if !methods.contains(&0) {
@@ -107,7 +191,14 @@ async fn negotiate(mut s: TcpStream) -> Result<(TcpStream, Target, u16)> {
         }
     };
     let port = s.read_u16().await?;
-    Ok((s, target, port))
+    Ok((
+        Client {
+            stream: s,
+            protocol: LocalProtocol::Socks,
+        },
+        target,
+        port,
+    ))
 }
 const DEFAULT_RX: usize = 384 * 1024;
 const TX_SIZE: usize = 128 * 1024;
@@ -210,15 +301,15 @@ struct Flow {
     original: Option<SocketHandle>,
     alternatives: std::vec::IntoIter<IpAddress>,
     port: u16,
-    client: TcpStream,
+    client: Client,
     handle: SocketHandle,
     started: std::time::Instant,
-    sent: usize,
+    sent: Option<usize>,
     closing: Option<std::time::Instant>,
 }
 impl Flow {
     fn pump(&mut self, s: &mut tcp::Socket, stats: &Stats) -> bool {
-        if !s.is_active() && self.sent == 10 && !s.can_recv() {
+        if !s.is_active() && self.sent.is_none() && !s.can_recv() {
             return false;
         }
         if self
@@ -228,32 +319,48 @@ impl Flow {
             s.abort();
             return false;
         }
-        if self.sent < 10 {
+        if let Some(sent) = self.sent {
             if self.started.elapsed() > Duration::from_secs(15) || !s.is_active() {
-                let _ = self.client.try_write(&reply(5));
+                self.client.fail(
+                    5,
+                    if s.is_active() {
+                        "TCP CONNECT timeout after 15s"
+                    } else {
+                        "TCP connection closed during CONNECT"
+                    },
+                );
                 return false;
             }
             if s.state() == tcp::State::SynSent {
                 return true;
             }
-            match self.client.try_write(&reply(0)[self.sent..]) {
-                Ok(n) => self.sent += n,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
-                Err(_) => return false,
+            let response = self.client.success();
+            if sent < response.len() {
+                match self.client.stream.try_write(&response[sent..]) {
+                    Ok(0) => return false,
+                    Ok(n) if sent + n < response.len() => {
+                        self.sent = Some(sent + n);
+                        return true;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+                    Err(_) => return false,
+                }
             }
-            if self.sent < 10 {
-                return true;
-            }
+            self.sent = None;
         }
         if s.can_recv() {
             let mut failed = false;
-            let _ = s.recv(|buf| match self.client.try_write(buf) {
+            let _ = s.recv(|buf| match self.client.stream.try_write(buf) {
                 Ok(n) => {
                     stats.down.fetch_add(n as u64, Ordering::Relaxed);
                     (n, ())
                 }
                 Err(e) => {
                     failed = e.kind() != ErrorKind::WouldBlock;
+                    if failed {
+                        log::warn!("Proxy downstream write failed: {e}");
+                    }
                     (0, ())
                 }
             });
@@ -265,7 +372,7 @@ impl Flow {
         if s.can_send() {
             let mut end = false;
             let mut reset = false;
-            let _ = s.send(|buf| match self.client.try_read(buf) {
+            let _ = s.send(|buf| match self.client.read_payload(buf) {
                 Ok(n) => {
                     stats.up.fetch_add(n as u64, Ordering::Relaxed);
                     end = n == 0;
@@ -273,6 +380,9 @@ impl Flow {
                 }
                 Err(e) => {
                     reset = e.kind() != ErrorKind::WouldBlock;
+                    if reset {
+                        log::warn!("Proxy upstream read failed: {e}");
+                    }
                     (0, ())
                 }
             });
@@ -294,7 +404,7 @@ impl Flow {
     }
 }
 struct Lookup {
-    client: TcpStream,
+    client: Client,
     query: dns::QueryHandle,
     port: u16,
     name: String,
@@ -357,14 +467,17 @@ pub async fn run(
                 handshakes.spawn(timeout(Duration::from_secs(8), negotiate(client)));
             }
             Some(result) = handshakes.join_next(), if !handshakes.is_empty() => {
-                if let Ok(Ok(Ok((client, target, port)))) = result {
-                    match target {
+                match result {
+                    Err(e) => log::error!("Proxy negotiation task failed: {e}"),
+                    Ok(Err(_)) => log::warn!("Proxy handshake timeout after 8s"),
+                    Ok(Ok(Err(e))) => log::warn!("Proxy handshake failed: {e:#}"),
+                    Ok(Ok(Ok((client, target, port)))) => match target {
                         Target::Ip(addr) => pending.push_back((client,vec![addr].into_iter(),port,None,RxClass::Other)),
                         Target::Name(name) => {
                             let dns = sockets.get_mut::<dns::Socket>(dns_id);
                             match dns.start_query(iface.context(), &name, DnsQueryType::A) {
                                 Ok(q) => queries.push(Lookup{client,query:q,port,name,backup:false,started:std::time::Instant::now()}),
-                                Err(_) => { let _ = client.try_write(&reply(4)); }
+                                Err(_) => { client.fail(4, "DNS query setup failed"); }
                             }
                         }
                     }
@@ -384,7 +497,7 @@ pub async fn run(
         for i in (0..queries.len()).rev() {
             let q = &mut queries[i];
             let dns = sockets.get_mut::<dns::Socket>(if q.backup { backup_id } else { dns_id });
-            if connect_cancelled(&q.client) {
+            if connect_cancelled(&q.client.stream) {
                 dns.cancel_query(q.query);
                 queries.swap_remove(i);
                 continue;
@@ -424,12 +537,15 @@ pub async fn run(
                     continue;
                 }
             }
-            let _ = queries.swap_remove(i).client.try_write(&reply(4));
+            queries
+                .swap_remove(i)
+                .client
+                .fail(4, "tunnel DNS failed or timed out");
         }
         // Retry a different A record only before reporting SOCKS success.
         for i in (0..flows.len()).rev() {
             let f = &mut flows[i];
-            if f.sent == 0 && connect_cancelled(&f.client) {
+            if f.sent == Some(0) && connect_cancelled(&f.client.stream) {
                 pool.remove(&mut sockets, f.handle);
                 if let Some(first) = f.original {
                     pool.remove(&mut sockets, first);
@@ -455,7 +571,7 @@ pub async fn run(
                     f.original = None;
                 }
             }
-            if f.sent != 0 || f.alternatives.len() == 0 {
+            if f.sent != Some(0) || f.alternatives.len() == 0 {
                 continue;
             }
             let socket = sockets.get::<tcp::Socket>(f.handle);
@@ -481,7 +597,10 @@ pub async fn run(
             else {
                 break;
             };
-            let Some(addr) = alternatives.next().filter(|_| !connect_cancelled(&client)) else {
+            let Some(addr) = alternatives
+                .next()
+                .filter(|_| !connect_cancelled(&client.stream))
+            else {
                 if let Some(first) = original {
                     pool.remove(&mut sockets, first);
                 }
@@ -505,7 +624,7 @@ pub async fn run(
                 if let Some(first) = original {
                     pool.remove(&mut sockets, first);
                 }
-                let _ = client.try_write(&reply(5));
+                client.fail(5, "TCP connect setup failed");
                 continue;
             }
             flows.push(Flow {
@@ -516,7 +635,7 @@ pub async fn run(
                 handle,
                 class,
                 started: std::time::Instant::now(),
-                sent: 0,
+                sent: Some(0),
                 closing: None,
             });
         }

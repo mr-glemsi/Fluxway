@@ -147,8 +147,10 @@ export component MainWindow inherits Window {
     icon: @image-url("../assets/fluxway.png");
     preferred-width: 400px;
     preferred-height: 540px;
-    min-width: 380px;
-    min-height: 500px;
+    min-width: 400px;
+    max-width: 400px;
+    min-height: 540px;
+    max-height: 540px;
     background: Theme.bg-base;
     default-font-family: "Segoe UI Variable";
     default-font-size: 13px;
@@ -160,7 +162,7 @@ export component MainWindow inherits Window {
     in-out property <string> toast-text: "";
 
     // Version & Update Banner (0=hidden, 1=prompt, 2=downloading, 3=ready)
-    in property <string> app-version: "v0.3.0";
+    in property <string> app-version: "v0.3.1";
     in property <string> masque-version: "missing";
     in property <int> update-stage: 0;
     in property <string> update-message: "";
@@ -297,6 +299,9 @@ export component MainWindow inherits Window {
     callback set-custom-endpoint(string);
     callback regen-warp-identity();
     callback unlock-advanced();
+    in property <string> t-open-logs;
+    in property <string> t-copy-error;
+    callback open-logs();
     callback copy-diagnostics();
     callback toggle-traffic-video-only(bool);
     callback toggle-traffic-logging(bool);
@@ -598,6 +603,7 @@ export component MainWindow inherits Window {
                                         }
                                         Text {
                                             text: root.status-subtitle;
+                                            min-width: 0px;
                                             color: Theme.text-secondary;
                                             font-size: 12px;
                                             overflow: elide;
@@ -605,7 +611,12 @@ export component MainWindow inherits Window {
                                     }
                                 }
 
-                                Rectangle {
+                                if root.status-kind == 3 : SmallBtn {
+                                    width: 110px;
+                                    label: root.t-copy-error;
+                                    clicked => { root.copy-text(root.status-subtitle); }
+                                }
+                                if root.status-kind != 3 : Rectangle {
                                     height: 22px;
                                     horizontal-stretch: 0;
                                     y: (parent.height - self.height) / 2;
@@ -1357,6 +1368,11 @@ export component MainWindow inherits Window {
                                 clicked => { root.copy-diagnostics(); }
                             }
                         }
+                    }
+
+                    SmallBtn {
+                        label: root.t-open-logs;
+                        clicked => { root.open-logs(); }
                     }
 
                     // Updates Card

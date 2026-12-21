@@ -5,8 +5,12 @@ export component MiniPopup inherits Window {
     icon: @image-url("../assets/fluxway.png");
     no-frame: true;
     always-on-top: true;
-    width: 290px;
-    height: 210px;
+    preferred-width: 290px;
+    preferred-height: 210px;
+    min-width: 290px;
+    max-width: 290px;
+    min-height: 210px;
+    max-height: 210px;
     background: Theme.bg-base;
     default-font-family: "Segoe UI Variable";
     default-font-size: 13px;
@@ -23,6 +27,9 @@ export component MiniPopup inherits Window {
     in property <string> pause-btn-label: "15 dk Duraklat";
     in property <string> open-main-label: "Ana Pencere";
 
+    in property <string> error-text;
+    in property <string> copy-error-label;
+    callback copy-error(string);
     callback toggle-connect();
     callback toggle-pause();
     callback open-main-window();
@@ -123,8 +130,37 @@ export component MiniPopup inherits Window {
                 }
             }
 
+            if root.status-kind == 3 : HorizontalLayout {
+                height: 36px;
+                spacing: 6px;
+                Text {
+                    text: root.error-text;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    color: Theme.red-text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    font-size: 12px;
+                }
+                Rectangle {
+                    width: error-label.preferred-width + 16px;
+                    border-radius: 6px;
+                    background: Theme.red-soft;
+                    error-label := Text {
+                        text: root.copy-error-label;
+                        font-size: 12px;
+                        color: Theme.red-text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.copy-error(root.error-text); }
+                    }
+                }
+            }
             // 2. Live Speed Strip
-            Rectangle {
+            if root.status-kind != 3 : Rectangle {
                 height: 36px;
                 border-radius: 6px;
                 background: Theme.bg-surface;

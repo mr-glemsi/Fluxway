@@ -9,7 +9,9 @@ struct Stats {
     down: AtomicU64,
     up: AtomicU64,
     active: AtomicU8,
+    quic: std::sync::Mutex<Option<quinn::Connection>>,
 }
+pub mod http_proxy;
 mod proxy;
 mod tls;
 mod wire;
@@ -91,6 +93,10 @@ impl EngineHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
+    pub fn quic_rtt(&self) -> Option<Duration> {
+        let connection = self.stats.quic.lock().ok()?.clone()?;
+        Some(connection.rtt())
+    }
     pub fn protocol(&self) -> Option<Protocol> {
         self.worker
             .as_ref()
@@ -147,10 +153,11 @@ pub fn start(config: Config) -> Result<EngineHandle> {
                     let mut jobs = JoinSet::new();
                     let connected = tokio::select! {
                         _ = &mut done => return Ok(()),
-                        result = wire::connect(&config, &mut jobs, input, out) => result,
+                        result = wire::connect(&config, &mut jobs, input, out, &shared) => result,
                     };
                     match connected {
                         Ok((proto, endpoint)) => {
+                            log::info!("MASQUE {proto:?} active, local proxy {}", listener.local_addr()?);
                             shared.active.store(
                                 if proto == Protocol::H3 { 3 } else { 2 },
                                 Ordering::Release,
@@ -164,10 +171,17 @@ pub fn start(config: Config) -> Result<EngineHandle> {
                             delay = 1;
                             let stopping = tokio::select! {
                                 _ = &mut done => true,
-                                _ = proxy::run(&listener, &config, &shared, tx, rx) => false,
-                                _ = jobs.join_next() => false,
+                                result = proxy::run(&listener, &config, &shared, tx, rx) => {
+                                    log::error!("{proto:?} proxy stopped: {result:?}");
+                                    false
+                                }
+                                result = jobs.join_next() => {
+                                    log::warn!("{proto:?} transport stopped: {result:?}");
+                                    false
+                                }
                             };
                             shared.active.store(0, Ordering::Release);
+                            shared.quic.lock().unwrap().take();
                             // Flush CONNECTION_CLOSE before dropping the UDP socket on reconnect.
                             if let Some(ep) = endpoint {
                                 ep.close(0u32.into(), b"disconnect");
@@ -179,9 +193,10 @@ pub fn start(config: Config) -> Result<EngineHandle> {
                             }
                         }
                         Err(e) if !initialized => return Err(e),
-                        Err(_) => {}
+                        Err(e) => log::warn!("MASQUE reconnect failed: {e:#}"),
                     }
                     jobs.shutdown().await;
+                    log::info!("MASQUE reconnect in {delay}s");
                     tokio::select! {
                         _ = &mut done => return Ok(()),
                         _ = tokio::time::sleep(Duration::from_secs(delay)) => {}

@@ -42,6 +42,13 @@ impl MasqueManager {
             Protocol::H2 => ActiveProtocol::Http2,
         })
     }
+    pub fn quic_rtt_ms(&self) -> Option<u32> {
+        self.engines
+            .iter()
+            .filter_map(EngineHandle::quic_rtt)
+            .max()
+            .map(|rtt| rtt.as_millis().min(u32::MAX as u128) as u32)
+    }
     pub fn byte_totals(&self) -> (u64, u64) {
         self.engines
             .iter()

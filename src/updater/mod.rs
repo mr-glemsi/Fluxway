@@ -16,7 +16,7 @@ use crate::core::paths::{AppMode, AppPaths};
 use crate::network::http::build_http_agent;
 
 const FLUXWAY_RELEASES_API: &str = "https://api.github.com/repos/mr-glemsi/Fluxway/releases/latest";
-const USER_AGENT: &str = "Fluxway/0.3.0";
+const USER_AGENT: &str = "Fluxway/0.3.1";
 
 #[derive(Debug, Deserialize)]
 struct GithubRelease {

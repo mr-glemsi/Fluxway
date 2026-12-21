@@ -119,9 +119,15 @@ async fn server2(listener: TcpListener, tls: rustls::ServerConfig) -> Result<()>
         _=conn.accept()=>break,
         d=rx.data()=>{
         let data=d.unwrap()?;
-        assert_eq!(data[0],0);
-        assert_eq!(data[1] as usize,data.len()-2);
-        if let Some(p)=echo(&data[2..]){tx.send_data([&[0,p.len() as u8][..],&p].concat().into(),false)?;}
+        let mut frame = bytes::BytesMut::from(&data[..]);
+        let (kind, packet) = wire::capsule(&mut frame)?.unwrap();
+        assert_eq!(kind, 0);
+        if let Some(p) = echo(&packet) {
+            wire::encode_varint(0, &mut frame)?;
+            wire::encode_varint(p.len() as u64, &mut frame)?;
+            frame.extend_from_slice(&p);
+            tx.send_data(frame.freeze(), false)?;
+        }
         }
         }
     }
@@ -153,6 +159,7 @@ async fn exercise(proto: Protocol) -> Result<()> {
     };
     let engine = tokio::task::spawn_blocking(move || start(c)).await??;
     assert_eq!(engine.protocol(), Some(proto));
+    assert_eq!(engine.quic_rtt().is_some(), proto == Protocol::H3);
     let addr = engine.local_addr();
     let mut s = TcpStream::connect(addr).await?;
     if proto == Protocol::H3 {
@@ -169,6 +176,20 @@ async fn exercise(proto: Protocol) -> Result<()> {
     let mut echo = [0; 4];
     s.read_exact(&mut echo).await?;
     assert_eq!(&echo, b"test");
+    let mut http = TcpStream::connect(addr).await?;
+    http.write_all(b"CONNECT echo.test:443 HTTP/1.1\r\nHost: echo.test:443\r\n\r\nearly")
+        .await?;
+    let expected = b"HTTP/1.1 200 Connection Established\r\n\r\nearly";
+    let mut actual = vec![0; expected.len()];
+    http.read_exact(&mut actual).await?;
+    assert_eq!(actual, expected);
+    let mut get = TcpStream::connect(addr).await?;
+    get.write_all(b"GET http://echo.test/media HTTP/1.1\r\nHost: echo.test\r\n\r\n")
+        .await?;
+    let expected = b"GET /media HTTP/1.1\r\nHost: echo.test\r\nConnection: close\r\n\r\n";
+    actual.resize(expected.len(), 0);
+    get.read_exact(&mut actual).await?;
+    assert_eq!(actual, expected);
     engine.shutdown()?;
     assert!(TcpStream::connect(addr).await.is_err());
     let _rebound = TcpListener::bind(addr).await?;
