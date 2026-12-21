@@ -22,7 +22,7 @@ Lightweight, zero-UAC YouTube CDN & MASQUE tunnel manager for Windows 11.
 
 </div>
 
-Fluxway routes **only YouTube CDN domains** (and any custom domains you add) through a Cloudflare WARP MASQUE tunnel powered by the embedded Rust MASQUE engine. It is built natively with Rust and Slint's CPU-only software renderer, requires no administrator privileges, installs no network drivers, and releases its UI resources completely when closed to the system tray.
+Fluxway routes **only YouTube CDN domains** (and any custom domains you add) through a Cloudflare WARP MASQUE tunnel powered by a built-in pure Rust MASQUE engine in a single self-contained executable. It is built natively with Rust and Slint's CPU-only software renderer, requires no administrator privileges, installs no network drivers, and releases its UI resources completely when closed to the system tray.
 
 > [!IMPORTANT]
 > ### Who Is This For? / Who Is This NOT For?
@@ -41,21 +41,28 @@ Download from [Releases](https://github.com/mr-glemsi/Fluxway/releases/latest):
 | **Portable** | `Fluxway-Portable-*-win64.zip` | Keeps settings and config in its own folder with self-updating ZIP support |
 
 ### First Launch
-Fluxway includes its MASQUE engine in the executable. It reuses an existing WARP identity or registers one on first use. Advanced settings offer BBRv3 (default), Cubic and Reno for HTTP/3.
+Fluxway bundles its pure Rust MASQUE engine directly inside the executable — there is no separate engine download on first launch and no separate engine update step. Existing WARP identities (`config.json`) and settings (`settings.json`) are preserved automatically when upgrading, or a new free WARP identity is registered silently on first use.
 
 ### Windows SmartScreen
 Fluxway is open-source and unsigned, so Windows SmartScreen may warn you on first run. If you prefer not to run prebuilt binaries, you can compile it directly from source below.
 
 ## Features
 
+**Built-In Rust MASQUE Engine**
+- Single self-contained executable with `HTTP/3` over QUIC and automatic `HTTP/2` fallback — no external binary download or child process
+- Selectable congestion control modes in **Advanced** settings: **BBRv3** (default), **Cubic**, and **Reno**
+- Domain-aware adaptive buffer pooling keeps memory usage low during parallel downloads without throttling high-bitrate media streams
+- Custom endpoint overrides are applied in memory without writing an extra copy of saved credentials to disk
+
 **Lightweight Native Footprint**
 - Built with Rust and Slint using CPU-only software rendering with crisp DirectWrite text — no Electron, no WebView2, and no GPU overhead
+- Significantly reduced memory footprint compared to external-process tunnel architectures
 - Closing the window fully releases the UI and timers from memory while keeping the tunnel running quietly in the system tray
 
 **Direct Bypass & Live Visibility**
 - When the Traffic Log is turned off, your browser connects straight to the embedded SOCKS5 listener with no extra proxy layer in between
 - Optional **Live Traffic Log** shows active `googlevideo.com` connections without opening browser DevTools, with video-only filtering, copy, and `.txt` export
-- Zero-overhead live upload/download speed display while a window is open
+- Live upload/download transfer rates are read directly from the built-in tunnel engine while a window is open
 
 **Tray Mini-Popup & Quick Controls**
 - Single left-click opens a compact dark **Mini-Popup** above the taskbar that automatically closes when unfocused
@@ -65,7 +72,8 @@ Fluxway is open-source and unsigned, so Windows SmartScreen may warn you on firs
 **Self-Healing & Reliability**
 - Watchdog monitors tunnel health, restarts stalled connections, falls back from **HTTP/3 to HTTP/2** after repeated drops, and refreshes the WARP identity if needed
 - Waits for an active internet connection on startup and recovers smoothly after sleep or network changes
-- Ensures the tunnel engine always closes cleanly alongside Fluxway, even after an unexpected crash
+- Cleanly cancels timed-out SOCKS5 connection attempts inside the engine so stalled DNS/TCP retries do not linger in the background
+- Separates speed-test latency from the live tunnel health indicator and validates startup and downloads strictly to avoid inaccurate results
 
 **8 Interface Languages**
 - Automatically follows your Windows display language on first launch: English, Türkçe, Español, Deutsch, Français, Русский, Português, and 简体中文
@@ -100,7 +108,7 @@ When opening an issue, please attach the output of **Settings → Copy Diagnosti
 
 ## Credits
 
-- **Tunnel engine** — [fluxway-masque](crates/fluxway-masque), adapted in part from [usque-app](https://github.com/GeorgeXie2333/usque-app) under its [MIT license](LICENSE-usque-app).
+- **Tunnel engine:** [fluxway-masque](crates/fluxway-masque), adapted in part from [usque-app](https://github.com/GeorgeXie2333/usque-app) under its [MIT license](LICENSE-usque-app)
 - **UI framework:** **Made with Slint** ([slint.dev](https://slint.dev))
 - **Infrastructure:** Cloudflare WARP / MASQUE free transport
 
