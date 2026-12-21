@@ -4,7 +4,6 @@ use crate::core::logger::{redact_secrets, Logger};
 use crate::core::paths::AppPaths;
 use crate::core::settings::Settings;
 use crate::core::state::AppSnapshot;
-use crate::core::usque::UsqueManager;
 use crate::win32::clipboard::copy_text_to_clipboard;
 use crate::win32::proxy::{get_current_auto_config_url, is_manual_proxy_enabled};
 
@@ -14,7 +13,7 @@ pub fn build_diagnostics_report(
     snapshot: &AppSnapshot,
     logger: &Logger,
 ) -> String {
-    let usque_ver = UsqueManager::installed_version(paths).unwrap_or_else(|| "missing".to_string());
+    let masque_ver = fluxway_masque::VERSION;
     let cur_pac = get_current_auto_config_url()
         .ok()
         .flatten()
@@ -47,10 +46,11 @@ pub fn build_diagnostics_report(
         "=== Fluxway Diagnostics ===\n\
          Fluxway Version: v{}\n\
          Mode: {:?}\n\
-         usque Version: {usque_ver}\n\
+         Embedded MASQUE version: {masque_ver}\n\
          Status: {}\n\
          Routing Mode: {:?}\n\
          Protocol Mode: {:?}\n\
+         Congestion control: {:?}\n\
          Multiplex: {}\n\
          IPv6 Enabled: {}\n\
          Custom Endpoint: {}\n\
@@ -70,6 +70,7 @@ pub fn build_diagnostics_report(
         snapshot.status.short_summary(snapshot.telemetry.latency_ms),
         settings.routing_mode,
         settings.protocol_mode,
+        settings.congestion_control,
         settings.multiplex,
         settings.ipv6_enabled,
         if settings.custom_endpoint.is_empty() {

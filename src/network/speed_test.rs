@@ -7,7 +7,7 @@ use crate::win32::util::unix_now_secs;
 const LATENCY_URL: &str = "https://www.youtube.com/generate_204";
 // 8 MiB real CDN stream payload for accurate sustained 4K throughput measurement.
 const SPEED_URL_BASE: &str = "https://speed.cloudflare.com/__down?bytes=8388608";
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Fluxway/0.2.0";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Fluxway/0.3.0";
 const READ_BUF_SIZE: usize = 128 * 1024;
 const WARMUP_DISCARD_BYTES: u64 = 512 * 1024;
 
@@ -40,7 +40,7 @@ fn build_agent(socks_port: Option<u16>) -> Result<ureq::Agent, String> {
 /// Two-stage benchmark:
 /// 1. Latency (TTFB in ms): warm-up + best of 2 lightweight YouTube `generate_204` probes.
 /// 2. Speed (Mbps): downloads 8 MiB, discarding the first 512 KB (TCP slow-start & TTFB).
-fn measure_path(socks_port: Option<u16>) -> Result<(u32, f64), String> {
+pub(crate) fn measure_path(socks_port: Option<u16>) -> Result<(u32, f64), String> {
     let agent = build_agent(socks_port)?;
 
     // Stage 1: Warm-up request (establish pooled keep-alive connection where possible).
@@ -101,6 +101,7 @@ fn measure_path(socks_port: Option<u16>) -> Result<(u32, f64), String> {
         }
     }
 
+    if measured_bytes+warmup_bytes != 8388608 {return Err(format!("Incomplete benchmark ({} bytes)",measured_bytes+warmup_bytes));}
     let (bytes_for_calc, elapsed_secs) = match dl_start {
         Some(start) if measured_bytes > 0 => {
             (measured_bytes, start.elapsed().as_secs_f64().max(0.001))

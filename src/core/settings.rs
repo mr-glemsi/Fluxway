@@ -46,6 +46,8 @@ pub struct Settings {
     pub routing_mode: RoutingMode,
     pub protocol_mode: ProtocolMode,
     pub multiplex: u8,
+    #[serde(deserialize_with = "read_congestion")]
+    pub congestion_control: fluxway_masque::Congestion,
     pub start_with_windows: bool,
     pub auto_connect: bool,
     pub start_minimized: bool,
@@ -60,12 +62,23 @@ pub struct Settings {
     pub preferred_pac_port: u16,
 }
 
+fn read_congestion<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<fluxway_masque::Congestion, D::Error> {
+    let raw = String::deserialize(d)?;
+    if raw == "bbrv2" {
+        return Ok(Default::default());
+    }
+    fluxway_masque::Congestion::deserialize(serde::de::value::StringDeserializer::new(raw))
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             routing_mode: RoutingMode::AutoSystemPac,
             protocol_mode: ProtocolMode::Auto,
             multiplex: 1,
+            congestion_control: Default::default(),
             start_with_windows: false,
             auto_connect: false,
             start_minimized: false,
@@ -155,4 +168,33 @@ pub fn sanitize_domain(input: &str) -> Option<String> {
         return None;
     }
     Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxway_masque::Congestion;
+    #[test]
+    fn compatibility_and_controller_round_trip() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"multiplex":2,"language":"tr"}"#).unwrap();
+        assert_eq!(settings.congestion_control, Congestion::Bbrv3);
+        let legacy: Settings =
+            serde_json::from_str(r#"{"language":"tr","multiplex":3,"congestion_control":"bbrv2"}"#)
+                .unwrap();
+        assert_eq!(legacy.congestion_control, Congestion::Bbrv3);
+        assert_eq!(legacy.multiplex, 3);
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap()["congestion_control"],
+            "bbrv3"
+        );
+        for (mode, label) in Congestion::ALL.into_iter().zip(["bbrv3", "cubic", "reno"]) {
+            settings.congestion_control = mode;
+            let value = serde_json::to_value(&settings).unwrap();
+            assert_eq!(value["congestion_control"], label);
+            let loaded: Settings = serde_json::from_value(value).unwrap();
+            assert_eq!(loaded.congestion_control, mode);
+            assert_eq!(loaded.multiplex, 2);
+        }
+    }
 }

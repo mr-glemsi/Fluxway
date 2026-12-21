@@ -22,7 +22,7 @@ Lightweight, zero-UAC YouTube CDN & MASQUE tunnel manager for Windows 11.
 
 </div>
 
-Fluxway routes **only YouTube CDN domains** (and any custom domains you add) through a Cloudflare WARP MASQUE tunnel powered by [`usque`](https://github.com/Diniboy1123/usque). It is built natively with Rust and Slint's CPU-only software renderer, requires no administrator privileges, installs no network drivers, and releases its UI resources completely when closed to the system tray.
+Fluxway routes **only YouTube CDN domains** (and any custom domains you add) through a Cloudflare WARP MASQUE tunnel powered by the embedded Rust MASQUE engine. It is built natively with Rust and Slint's CPU-only software renderer, requires no administrator privileges, installs no network drivers, and releases its UI resources completely when closed to the system tray.
 
 > [!IMPORTANT]
 > ### Who Is This For? / Who Is This NOT For?
@@ -41,7 +41,7 @@ Download from [Releases](https://github.com/mr-glemsi/Fluxway/releases/latest):
 | **Portable** | `Fluxway-Portable-*-win64.zip` | Keeps settings and config in its own folder with self-updating ZIP support |
 
 ### First Launch
-On first launch, Fluxway automatically downloads the latest Windows release of [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque) with a progress bar and silently registers a free Cloudflare WARP identity in the background.
+Fluxway includes its MASQUE engine in the executable. It reuses an existing WARP identity or registers one on first use. Advanced settings offer BBRv3 (default), Cubic and Reno for HTTP/3.
 
 ### Windows SmartScreen
 Fluxway is open-source and unsigned, so Windows SmartScreen may warn you on first run. If you prefer not to run prebuilt binaries, you can compile it directly from source below.
@@ -53,7 +53,7 @@ Fluxway is open-source and unsigned, so Windows SmartScreen may warn you on firs
 - Closing the window fully releases the UI and timers from memory while keeping the tunnel running quietly in the system tray
 
 **Direct Bypass & Live Visibility**
-- When the Traffic Log is turned off, your browser connects straight to `usque` with no extra proxy layer in between
+- When the Traffic Log is turned off, your browser connects straight to the embedded SOCKS5 listener with no extra proxy layer in between
 - Optional **Live Traffic Log** shows active `googlevideo.com` connections without opening browser DevTools, with video-only filtering, copy, and `.txt` export
 - Zero-overhead live upload/download speed display while a window is open
 
@@ -100,7 +100,7 @@ When opening an issue, please attach the output of **Settings → Copy Diagnosti
 
 ## Credits
 
-- **Tunnel engine:** [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque) (MIT License) — downloaded automatically from its official releases on first launch
+- **Tunnel engine** — [fluxway-masque](crates/fluxway-masque), adapted in part from [usque-app](https://github.com/GeorgeXie2333/usque-app) under its [MIT license](LICENSE-usque-app).
 - **UI framework:** **Made with Slint** ([slint.dev](https://slint.dev))
 - **Infrastructure:** Cloudflare WARP / MASQUE free transport
 

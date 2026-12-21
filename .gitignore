@@ -7,11 +7,11 @@
 assets/icon_source.png
 ui-preview.html
 
-# Runtime state, secrets & downloaded engine
+# Runtime state, secrets
 settings.json
 config.json
 pac_backup.json
-usque.exe
-usque_version.txt
+config.register.tmp.json
+/*.exe
 portable.flag
 *.log

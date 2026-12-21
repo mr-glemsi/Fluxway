@@ -160,15 +160,12 @@ export component MainWindow inherits Window {
     in-out property <string> toast-text: "";
 
     // Version & Update Banner (0=hidden, 1=prompt, 2=downloading, 3=ready)
-    in property <string> app-version: "v0.2.0";
-    in property <string> usque-version: "missing";
+    in property <string> app-version: "v0.3.0";
+    in property <string> masque-version: "missing";
     in property <int> update-stage: 0;
     in property <string> update-message: "";
     in property <float> update-progress: 0.0;
     in property <bool> update-checking: false;
-    in property <bool> usque-update-available: false;
-    in property <bool> usque-updating: false;
-    in property <string> usque-latest-label: "";
     in property <string> update-status-note: "";
 
     // Tunnel status (0=disconnected, 1=connected H3/normal, 2=amber connecting/fallback, 3=error)
@@ -204,6 +201,9 @@ export component MainWindow inherits Window {
     // Settings
     in property <int> routing-mode: 0; // 0=Auto PAC, 1=Manual
     in property <int> protocol-mode: 0; // 0=Auto, 1=H3, 2=H2
+    in property <int> congestion: 0;
+    in property <string> t-congestion;
+    callback set-congestion(int);
     in property <int> multiplex: 1; // 1..4
     in property <bool> start-with-windows: false;
     in property <bool> auto-connect: false;
@@ -252,14 +252,13 @@ export component MainWindow inherits Window {
     in property <string> t-routing-manual: "Manuel / FoxyProxy";
     in property <string> t-protocol: "Protokol";
     in property <string> t-multiplex: "Multiplex";
-    in property <string> t-multiplex-hint: "Eşzamanlı usque işçisi";
+    in property <string> t-multiplex-hint: "Eşzamanlı MASQUE bağlantısı";
     in property <string> t-win-start: "Windows ile başlat";
     in property <string> t-auto-connect: "Açılışta otomatik bağlan";
     in property <string> t-start-minimized: "Tepside başlat";
     in property <string> t-language: "Dil";
     in property <string> t-check-updates: "Güncellemeleri Kontrol Et";
     in property <string> t-check-btn: "Kontrol Et";
-    in property <string> t-update-usque: "usque Güncelle";
     in property <string> t-adv-gate-title: "Gelişmiş Ayarlar";
     in property <string> t-adv-gate-desc: "";
     in property <string> t-adv-gate-open: "Anladım, Aç";
@@ -289,7 +288,6 @@ export component MainWindow inherits Window {
     callback set-start-minimized(bool);
     callback set-language(string);
     callback check-updates();
-    callback update-usque();
     callback start-app-update();
     callback install-app-update();
     callback dismiss-update();
@@ -1378,7 +1376,7 @@ export component MainWindow inherits Window {
                                     horizontal-stretch: 1;
                                     Text { text: root.t-check-updates; color: Theme.text-primary; font-size: 13px; overflow: elide; }
                                     Text {
-                                        text: "Fluxway " + root.app-version + " • usque " + root.usque-version;
+                                        text: "Fluxway " + root.app-version + " • MASQUE " + root.masque-version;
                                         color: Theme.text-muted;
                                         font-size: 11px;
                                         overflow: elide;
@@ -1392,25 +1390,6 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            if root.usque-update-available : HorizontalLayout {
-                                alignment: space-between;
-                                spacing: 8px;
-                                Text {
-                                    text: "usque " + root.usque-latest-label;
-                                    color: Theme.accent;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                    horizontal-stretch: 1;
-                                }
-                                SmallBtn {
-                                    y: (parent.height - self.height) / 2;
-                                    label: root.usque-updating ? "..." : root.t-update-usque;
-                                    accent: true;
-                                    enabled: !root.usque-updating;
-                                    clicked => { root.update-usque(); }
-                                }
-                            }
 
                             if root.update-status-note != "" : Text {
                                 text: root.update-status-note;
@@ -1422,7 +1401,7 @@ export component MainWindow inherits Window {
                     }
 
                     Text {
-                        text: "Fluxway " + root.app-version + " • Diniboy1123/usque (MIT) • Made with Slint";
+                        text: "Fluxway " + root.app-version + " • fluxway-masque (MIT) • Made with Slint";
                         color: Theme.text-muted;
                         font-size: 11px;
                         horizontal-alignment: center;
@@ -1639,6 +1618,18 @@ export component MainWindow inherits Window {
                                 CompactSwitch { y: (parent.height - self.height) / 2; checked: root.ipv6-enabled; toggled => { root.set-ipv6(!root.ipv6-enabled); } }
                             }
 
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: root.t-congestion; color: Theme.text-primary; font-size: 13px; }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    for name[i] in ["BBRv3","Cubic","Reno"]: SegmentBtn {
+                                        label: name;
+                                        active: root.congestion == i;
+                                        clicked => { root.set-congestion(i); }
+                                    }
+                                }
+                            }
                             VerticalLayout {
                                 spacing: 6px;
                                 Text { text: root.t-custom-endpoint; color: Theme.text-primary; font-size: 13px; overflow: elide; }

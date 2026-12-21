@@ -13,12 +13,10 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use crate::core::controller::Controller;
 use crate::core::logger::Logger;
 use crate::core::paths::{AppMode, AppPaths};
-use crate::core::usque::UsqueManager;
 use crate::network::http::build_http_agent;
 
 const FLUXWAY_RELEASES_API: &str = "https://api.github.com/repos/mr-glemsi/Fluxway/releases/latest";
-const USQUE_RELEASES_API: &str = "https://api.github.com/repos/Diniboy1123/usque/releases/latest";
-const USER_AGENT: &str = "Fluxway/0.2.0";
+const USER_AGENT: &str = "Fluxway/0.3.0";
 
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
@@ -59,18 +57,12 @@ pub enum UpdateStage {
 #[derive(Debug, Clone)]
 pub struct UpdaterSnapshot {
     pub stage: UpdateStage,
-    pub usque_latest_version: Option<String>,
-    pub usque_update_available: bool,
-    pub usque_updating: bool,
 }
 
 impl Default for UpdaterSnapshot {
     fn default() -> Self {
         Self {
             stage: UpdateStage::Idle,
-            usque_latest_version: None,
-            usque_update_available: false,
-            usque_updating: false,
         }
     }
 }
@@ -188,24 +180,9 @@ impl Updater {
             }
         }
 
-        // Check usque release.
-        let (usque_latest, usque_available) =
-            match fetch_latest_release(&agent, USQUE_RELEASES_API) {
-                Ok(rel) => {
-                    let local = UsqueManager::installed_version(&self.paths);
-                    let avail = match local {
-                        Some(ref loc) => is_newer_version(&rel.tag_name, loc),
-                        None => false,
-                    };
-                    (Some(rel.tag_name), avail)
-                }
-                Err(_) => (None, false),
-            };
 
         if let Ok(mut g) = self.state.lock() {
             g.stage = next_stage;
-            g.usque_latest_version = usque_latest;
-            g.usque_update_available = usque_available;
         }
         self.notify();
     }
@@ -324,7 +301,7 @@ impl Updater {
             }
         };
 
-        // Always clean PAC and stop usque before applying update.
+        // Always clean PAC and stop masque before applying update.
         controller.shutdown();
 
         let launch_res = match self.paths.mode {
@@ -345,48 +322,6 @@ impl Updater {
         on_quit();
     }
 
-    pub fn update_usque_engine_async(self: &Arc<Self>, controller: Arc<Controller>) {
-        {
-            let Ok(mut g) = self.state.lock() else {
-                return;
-            };
-            if g.usque_updating {
-                return;
-            }
-            g.usque_updating = true;
-        }
-        self.notify();
-
-        let this = Arc::clone(self);
-        let _ = thread::Builder::new()
-            .name("usque-update".to_string())
-            .spawn(move || {
-                let was_connected = controller.snapshot().status.is_connected();
-                if was_connected {
-                    controller.disconnect();
-                }
-                let res = UsqueManager::download_latest(&this.paths, &this.logger, |_p| {});
-                match res {
-                    Ok(()) => {
-                        controller.refresh_usque_version_cache();
-                        if let Ok(mut g) = this.state.lock() {
-                            g.usque_update_available = false;
-                            g.usque_updating = false;
-                        }
-                        if was_connected {
-                            controller.connect_async(false);
-                        }
-                    }
-                    Err(e) => {
-                        this.logger.error(&format!("usque update failed: {e}"));
-                        if let Ok(mut g) = this.state.lock() {
-                            g.usque_updating = false;
-                        }
-                    }
-                }
-                this.notify();
-            });
-    }
 }
 
 fn fetch_latest_release(agent: &ureq::Agent, api_url: &str) -> Result<GithubRelease, String> {

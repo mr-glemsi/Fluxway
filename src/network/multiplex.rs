@@ -14,7 +14,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const RELAY_BUF_SIZE: usize = 256 * 1024;
 
 /// High-throughput async Tokio round-robin forwarder used when `multiplex > 1`
-/// to distribute SOCKS5 connections across 2–4 `usque.exe` workers with 128 KB buffers.
+/// to distribute SOCKS5 connections across 2–4 embedded MASQUE workers with 128 KB buffers.
 pub struct MultiplexForwarder {
     stop_flag: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
@@ -26,7 +26,7 @@ impl MultiplexForwarder {
             return Err("MultiplexForwarder requires at least one backend port".to_string());
         }
 
-        let rt = network_runtime();
+        let rt = network_runtime()?;
         let std_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, public_port))
             .map_err(|e| format!("Failed to bind multiplex port {public_port}: {e}"))?;
         std_listener
@@ -45,11 +45,16 @@ impl MultiplexForwarder {
         let backends = Arc::new(backend_ports);
 
         let task = rt.spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 if stop_bg.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok((client, _)) = listener.accept().await else {
+                let accepted = tokio::select! {
+                result=listener.accept()=>result,
+                Some(_)=connections.join_next(), if !connections.is_empty()=>continue,
+                };
+                let Ok((client, _)) = accepted else {
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
@@ -60,7 +65,7 @@ impl MultiplexForwarder {
                 }
                 let b = Arc::clone(&backends);
                 let counter = Arc::clone(&rr);
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     relay_connection(client, &b, &counter).await;
                 });
             }
@@ -106,5 +111,7 @@ async fn relay_connection(mut client: TcpStream, backends: &[u16], rr: &AtomicUs
 
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
-    let _ = copy_bidirectional_with_sizes(&mut client, &mut upstream, RELAY_BUF_SIZE, RELAY_BUF_SIZE).await;
+    let _ =
+        copy_bidirectional_with_sizes(&mut client, &mut upstream, RELAY_BUF_SIZE, RELAY_BUF_SIZE)
+            .await;
 }

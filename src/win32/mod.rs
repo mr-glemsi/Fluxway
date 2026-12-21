@@ -1,7 +1,6 @@
 pub mod autostart;
 pub mod clipboard;
 pub mod file_dialog;
-pub mod job_object;
 pub mod locale;
 pub mod popup;
 pub mod proxy;

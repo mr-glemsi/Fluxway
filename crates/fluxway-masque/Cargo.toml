@@ -1,0 +1,25 @@
+[package]
+name="fluxway-masque"
+version="0.3.0"
+edition="2021"
+license="MIT"
+
+[dependencies]
+bbr = "0.2.1"
+socket2 = "0.6"
+anyhow="1"
+base64="0.22"
+bytes="1"
+h2="0.4"
+http="1"
+p256={version="0.13",default-features=false,features=["pkcs8","arithmetic","alloc"]}
+qpack="0.1"
+quinn-proto={version="0.11", default-features=false, features=["rustls-ring"]}
+quinn={version="0.11",default-features=false,features=["rustls-ring","runtime-tokio"]}
+rcgen={version="0.13",default-features=false,features=["ring"]}
+rustls={version="0.23",default-features=false,features=["ring","std"]}
+serde={version="1",features=["derive"]}
+serde_json="1"
+smoltcp={version="0.12",default-features=false,features=["std","medium-ip","proto-ipv4","proto-ipv6","socket-tcp","socket-dns","dns-max-result-count-8"]}
+tokio={version="1",features=["rt","net","io-util","time","sync","macros"]}
+tokio-rustls={version="0.26",default-features=false,features=["ring"]}

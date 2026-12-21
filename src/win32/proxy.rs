@@ -354,3 +354,20 @@ pub fn install_panic_pac_hook(paths: AppPaths) {
         default_hook(info);
     }));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::is_fluxway_pac_url;
+
+    #[test]
+    fn cleanup_recognizes_local_pac_urls_only() {
+        assert!(is_fluxway_pac_url("http://127.0.0.1:8080/proxy.pac?v=1", None));
+        for other in [
+            "https://example.org/proxy.pac",
+            "http://127.0.0.1:8080/custom.pac",
+            "http://127.0.0.1:8080@example.org/proxy.pac",
+        ] {
+            assert!(!is_fluxway_pac_url(other, None));
+        }
+    }
+}

@@ -5,7 +5,6 @@ use crate::network::speed_test::TunnelTestResult;
 pub enum TunnelStatus {
     Disconnected,
     WaitingForNetwork,
-    DownloadingEngine { progress: f32 },
     RegisteringWarp,
     Connecting,
     Connected {
@@ -23,7 +22,6 @@ impl TunnelStatus {
             TunnelStatus::Connected { fallback: false, .. } => TrayIconColor::Green,
             TunnelStatus::Connected { fallback: true, .. }
             | TunnelStatus::WaitingForNetwork
-            | TunnelStatus::DownloadingEngine { .. }
             | TunnelStatus::RegisteringWarp
             | TunnelStatus::Connecting
             | TunnelStatus::Reconnecting { .. } => TrayIconColor::Yellow,
@@ -45,9 +43,6 @@ impl TunnelStatus {
         match self {
             TunnelStatus::Disconnected => "Disconnected".to_string(),
             TunnelStatus::WaitingForNetwork => "Waiting for network...".to_string(),
-            TunnelStatus::DownloadingEngine { progress } => {
-                format!("Downloading usque ({:.0}%)", progress * 100.0)
-            }
             TunnelStatus::RegisteringWarp => "Registering WARP...".to_string(),
             TunnelStatus::Connecting => "Connecting...".to_string(),
             TunnelStatus::Connected { protocol, fallback } => {
@@ -93,6 +88,6 @@ pub struct AppSnapshot {
     pub pac_url: String,
     pub manual_proxy_conflict: bool,
     pub telemetry: TelemetrySnapshot,
-    pub usque_version: String,
+    pub masque_version: String,
     pub last_test: Option<TunnelTestResult>,
 }
