@@ -965,7 +965,7 @@ pub(super) async fn run_with_tick(
                 f.syn_ms = f.client.tcp_started.map(|s| s.elapsed().as_millis());
             }
             let has_alt = f.alternatives.len() > 0;
-            let can_retry_syn = has_alt || f.syn_retries < MAX_SYN_RETRIES;
+            let can_retry_syn = f.syn_retries < MAX_SYN_RETRIES;
             if !can_retry_syn {
                 continue;
             }

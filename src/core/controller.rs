@@ -24,6 +24,7 @@ use crate::win32::proxy::{apply_system_pac, cleanup_pac_if_owned, is_manual_prox
 use crate::win32::util::unix_now_secs;
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
+const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const PROXY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -628,6 +629,7 @@ impl Controller {
                 ipv6_enabled: settings.ipv6_enabled,
                 custom_endpoint: &settings.custom_endpoint,
                 logger: &self.logger,
+                alternate_h3_endpoint: h3_resets % 2 == 1,
             }) {
                 Ok(active) => active,
                 Err(error) => {
@@ -660,10 +662,10 @@ impl Controller {
                 self.logger
                     .warn("H3 -> H2 fallback during MASQUE handshake");
             }
-            // Retry on the same live engine. Rebuilding it on a transient
-            // YouTube timeout would discard the established CONNECT-IP path.
+            // Retry on the same live engine with a tighter startup timeout (5s) so a
+            // blackholed WARP backend worker is rotated quickly instead of stalling UI.
             let decision = verify_path(active, true, |retry| {
-                self.path_probe(generation, masque_port, retry)
+                self.path_probe_with_timeout(generation, masque_port, retry, STARTUP_PROBE_TIMEOUT)
                     .map(|result| {
                         result.and_then(|ms| {
                             if candidate.protocol() == Some(active) {
@@ -675,14 +677,32 @@ impl Controller {
                     })
             });
             match decision {
-                Some(PathDecision::Ready(ms)) => break (active, ms),
+                Some(PathDecision::Ready(ms)) => {
+                    // If idle startup CONNECT is >1500ms on the first H3 session, we
+                    // likely landed on a SYN-throttled WARP worker; rotate once to
+                    // the alternate official H3 endpoint for a clean fast worker.
+                    if active == ActiveProtocol::Http3 && ms > 1_500 && h3_resets == 0 {
+                        candidate.stop();
+                        h3_resets += 1;
+                        attempts = 0;
+                        self.logger.warn(&format!(
+                            "Idle H3 startup CONNECT slow ({ms} ms); rotating to alternate H3 endpoint..."
+                        ));
+                        continue;
+                    }
+                    let display_ms = match candidate.quic_rtt_ms() {
+                        Some(q) if q < HEALTHY_QUIC_RTT_MS && ms > SLOW_H3_MS => q,
+                        _ => ms,
+                    };
+                    break (active, display_ms);
+                }
                 Some(PathDecision::Fallback(error)) => {
                     candidate.stop();
                     if requested == ActiveProtocol::Http3 && h3_resets == 0 {
                         h3_resets += 1;
                         attempts = 0;
                         self.logger.warn(&format!(
-                            "H3 path verification failed ({error}); resetting and reconnecting H3..."
+                            "H3 path verification failed ({error}); resetting and rotating H3 endpoint..."
                         ));
                         continue;
                     }
@@ -1319,6 +1339,16 @@ impl Controller {
     }
 
     fn path_probe(&self, generation: u64, port: u16, retry: bool) -> Option<Result<u32, String>> {
+        self.path_probe_with_timeout(generation, port, retry, HEALTH_PROBE_TIMEOUT)
+    }
+
+    fn path_probe_with_timeout(
+        &self,
+        generation: u64,
+        port: u16,
+        retry: bool,
+        timeout: Duration,
+    ) -> Option<Result<u32, String>> {
         self.during_session(generation, async {
             if retry {
                 self.logger.info(&format!(
@@ -1327,7 +1357,7 @@ impl Controller {
                 ));
                 tokio::time::sleep(VERIFY_BACKOFF).await;
             }
-            probe_socks5_health(port, HEALTH_PROBE_TIMEOUT).await
+            probe_socks5_health(port, timeout).await
         })
     }
 

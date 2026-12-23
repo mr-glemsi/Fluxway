@@ -1,6 +1,6 @@
 [package]
 name = "fluxway"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 authors = ["mr-glemsi"]
 description = "Ultra-lightweight YouTube CDN & MASQUE tunnel manager for Windows 11"

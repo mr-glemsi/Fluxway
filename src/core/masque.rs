@@ -20,6 +20,7 @@ pub struct MasqueStartOptions<'a> {
     pub logger: &'a Logger,
     pub auto: bool,
     pub congestion: Congestion,
+    pub alternate_h3_endpoint: bool,
 }
 #[derive(Default)]
 pub struct MasqueManager {
@@ -73,12 +74,20 @@ impl MasqueManager {
                 .h3_ip;
             let selected = match current {
                 IpAddr::V4(ip) if OFFICIAL_MASQUE_ENDPOINTS.contains(&ip) => {
-                    select_fastest_official_endpoint(ip).map(|(best, rtt, old)| {
+                    if o.alternate_h3_endpoint {
+                        let alt = alternate_official_h3_endpoint(ip);
                         o.logger.info(&format!(
-                            "H3 endpoint auto-tuned: {ip} ({old}ms) -> {best} ({rtt}ms)"
+                            "H3 endpoint rotated for fresh worker: {ip} -> {alt}"
                         ));
-                        IpAddr::V4(best)
-                    })
+                        Some(IpAddr::V4(alt))
+                    } else {
+                        select_fastest_official_endpoint(ip).map(|(best, rtt, old)| {
+                            o.logger.info(&format!(
+                                "H3 endpoint auto-tuned: {ip} ({old}ms) -> {best} ({rtt}ms)"
+                            ));
+                            IpAddr::V4(best)
+                        })
+                    }
                 }
                 _ => None,
             };
@@ -264,10 +273,17 @@ fn apply_endpoint_overrides(c: &mut Config, custom_ip: Option<IpAddr>, auto_h3_i
     }
 }
 
-const OFFICIAL_MASQUE_ENDPOINTS: &[Ipv4Addr] = &[
-    Ipv4Addr::new(162, 159, 198, 1),
-    Ipv4Addr::new(162, 159, 198, 2),
-];
+const OFFICIAL_H3_PRIMARY: Ipv4Addr = Ipv4Addr::new(162, 159, 198, 1);
+const OFFICIAL_H3_SECONDARY: Ipv4Addr = Ipv4Addr::new(162, 159, 198, 2);
+const OFFICIAL_MASQUE_ENDPOINTS: &[Ipv4Addr] = &[OFFICIAL_H3_PRIMARY, OFFICIAL_H3_SECONDARY];
+
+fn alternate_official_h3_endpoint(current_ip: Ipv4Addr) -> Ipv4Addr {
+    if current_ip == OFFICIAL_H3_PRIMARY {
+        OFFICIAL_H3_SECONDARY
+    } else {
+        OFFICIAL_H3_PRIMARY
+    }
+}
 
 fn probe_endpoint_tcp_rtt(ip: Ipv4Addr) -> Option<u32> {
     let addr = SocketAddr::from((ip, 443));
@@ -276,8 +292,9 @@ fn probe_endpoint_tcp_rtt(ip: Ipv4Addr) -> Option<u32> {
     Some(start.elapsed().as_millis().min(u32::MAX as u128) as u32)
 }
 
-/// Probes Cloudflare's official MASQUE IPv4 pair (`162.159.198.1` / `.2`) in parallel
-/// and returns the faster IP if it beats `current_ip` by at least 5 ms.
+/// Probes Cloudflare's official MASQUE IPv4 pair (`162.159.198.1` / `.2`) in parallel.
+/// Prefers `.1` for H3 when within 5 ms of `.2` (since `.2` carries all H2 TCP load),
+/// and switches away from `current_ip` whenever the other endpoint is >= 5 ms faster.
 fn select_fastest_official_endpoint(current_ip: Ipv4Addr) -> Option<(Ipv4Addr, u32, u32)> {
     let handles: Vec<_> = OFFICIAL_MASQUE_ENDPOINTS
         .iter()
@@ -300,11 +317,14 @@ fn select_fastest_official_endpoint(current_ip: Ipv4Addr) -> Option<(Ipv4Addr, u
         .find(|(ip, _)| *ip == current_ip)
         .map(|(_, rtt)| *rtt)?;
     let (best_ip, best_rtt) = results.into_iter().min_by_key(|(_, rtt)| *rtt)?;
-    if best_ip != current_ip && best_rtt.saturating_add(5) <= current_rtt {
-        Some((best_ip, best_rtt, current_rtt))
-    } else {
-        None
+    if best_ip != current_ip {
+        let prefer_primary =
+            best_ip == OFFICIAL_H3_PRIMARY && best_rtt <= current_rtt.saturating_add(5);
+        if prefer_primary || best_rtt.saturating_add(5) <= current_rtt {
+            return Some((best_ip, best_rtt, current_rtt));
+        }
     }
+    None
 }
 
 #[cfg(test)]
