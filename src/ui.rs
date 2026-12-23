@@ -39,6 +39,8 @@ struct UiSyncCache {
     traffic_video_only: bool,
     custom_domains: Vec<String>,
     domains_initialized: bool,
+    custom_endpoint: String,
+    endpoint_initialized: bool,
     last_speed_text: String,
     last_lat_text: String,
 }
@@ -194,9 +196,10 @@ pub fn toggle_mini_popup(controller: Arc<Controller>, updater: Arc<Updater>, exp
         });
     }
 
+    let _ = controller.sample_telemetry_if_window_open();
     let timer = Timer::default();
     let t_ctrl = Arc::clone(&controller);
-    timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+    timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let _ = t_ctrl.sample_telemetry_if_window_open();
         sync_open_popup(&t_ctrl);
     });
@@ -251,10 +254,11 @@ pub fn open_or_focus_window(controller: Arc<Controller>, updater: Arc<Updater>) 
 
     bind_callbacks(&window, &controller, &updater);
 
+    let _ = controller.sample_telemetry_if_window_open();
     let timer = Timer::default();
     let t_ctrl = Arc::clone(&controller);
     let t_upd = Arc::clone(&updater);
-    timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+    timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         let _ = t_ctrl.sample_telemetry_if_window_open();
         sync_open_window(&t_ctrl, &t_upd);
     });
@@ -922,7 +926,7 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
         }
         let down_str = format_rate(snap.telemetry.down_bytes_per_sec);
         let up_str = format_rate(snap.telemetry.up_bytes_per_sec);
-        let speed_str = format!("↓ {down_str}  ↑ {up_str}");
+        let speed_str = format!("↓ {down_str} ↑ {up_str}");
         if cache.last_speed_text != speed_str {
             w.set_speed_text(speed_str.as_str().into());
             cache.last_speed_text = speed_str;
@@ -997,8 +1001,10 @@ pub fn sync_open_window(controller: &Arc<Controller>, updater: &Arc<Updater>) {
             cache.domains_initialized = true;
         }
         w.set_ipv6_enabled(settings.ipv6_enabled);
-        if w.get_custom_endpoint().is_empty() && !settings.custom_endpoint.is_empty() {
-            w.set_custom_endpoint(settings.custom_endpoint.into());
+        if !cache.endpoint_initialized || cache.custom_endpoint != settings.custom_endpoint {
+            w.set_custom_endpoint(settings.custom_endpoint.clone().into());
+            cache.custom_endpoint = settings.custom_endpoint.clone();
+            cache.endpoint_initialized = true;
         }
         let log_ver = controller.logger().version();
         if !cache.log_initialized || cache.log_ver != log_ver {

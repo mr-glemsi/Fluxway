@@ -162,7 +162,7 @@ export component MainWindow inherits Window {
     in-out property <string> toast-text: "";
 
     // Version & Update Banner (0=hidden, 1=prompt, 2=downloading, 3=ready)
-    in property <string> app-version: "v0.3.1";
+    in property <string> app-version: "v0.3.2";
     in property <string> masque-version: "missing";
     in property <int> update-stage: 0;
     in property <string> update-message: "";
@@ -245,7 +245,7 @@ export component MainWindow inherits Window {
     in property <string> t-traffic-export-txt: ".txt Kaydet";
     in property <string> t-conflict-warning: "Manuel proxy açık olduğu için PAC devreye girmeyebilir";
     in property <string> t-copy: "Kopyala";
-    in property <string> t-bench-title: "YouTube Tünel Testi";
+    in property <string> t-bench-title: "Cloudflare Mbps · YouTube ms";
     in property <string> t-bench-btn: "Testi Başlat";
     in property <string> t-bench-direct: "Direkt Hat";
     in property <string> t-bench-tunnel: "Fluxway Tünel";
@@ -806,7 +806,7 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // Realistic YouTube Direct vs. Tunnel Test Card
+                    // Direct vs. Tunnel Test Card
                     Rectangle {
                         border-radius: 8px;
                         background: Theme.bg-surface;
@@ -1259,6 +1259,18 @@ export component MainWindow inherits Window {
                                 }
                             }
 
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: root.t-congestion; color: Theme.text-primary; font-size: 13px; }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    for name[i] in ["BBRv3","Cubic","Reno"]: SegmentBtn {
+                                        label: name;
+                                        active: root.congestion == i;
+                                        clicked => { root.set-congestion(i); }
+                                    }
+                                }
+                            }
                             HorizontalLayout {
                                 spacing: 8px;
                                 alignment: space-between;
@@ -1634,18 +1646,6 @@ export component MainWindow inherits Window {
                                 CompactSwitch { y: (parent.height - self.height) / 2; checked: root.ipv6-enabled; toggled => { root.set-ipv6(!root.ipv6-enabled); } }
                             }
 
-                            VerticalLayout {
-                                spacing: 6px;
-                                Text { text: root.t-congestion; color: Theme.text-primary; font-size: 13px; }
-                                HorizontalLayout {
-                                    spacing: 4px;
-                                    for name[i] in ["BBRv3","Cubic","Reno"]: SegmentBtn {
-                                        label: name;
-                                        active: root.congestion == i;
-                                        clicked => { root.set-congestion(i); }
-                                    }
-                                }
-                            }
                             VerticalLayout {
                                 spacing: 6px;
                                 Text { text: root.t-custom-endpoint; color: Theme.text-primary; font-size: 13px; overflow: elide; }

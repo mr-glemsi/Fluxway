@@ -13,13 +13,158 @@ use tokio::{
     net::TcpStream,
 };
 
+const MAX_ACK_COALESCE_BYTES: u32 = 32_768;
+
+fn pure_ipv4_tcp_ack(packet: &[u8]) -> Option<([u8; 4], u16, u16, u32, u32)> {
+    let ip = packet.get(2..)?;
+    if ip.len() != 40 || ip[0] != 0x45 || ip[9] != 6 || (ip[32] >> 4) != 5 || ip[33] != 0x10 {
+        return None;
+    }
+    let dst_ip = [ip[16], ip[17], ip[18], ip[19]];
+    let src_port = u16::from_be_bytes([ip[20], ip[21]]);
+    let dst_port = u16::from_be_bytes([ip[22], ip[23]]);
+    let seq = u32::from_be_bytes([ip[24], ip[25], ip[26], ip[27]]);
+    let ack = u32::from_be_bytes([ip[28], ip[29], ip[30], ip[31]]);
+    Some((dst_ip, src_port, dst_port, seq, ack))
+}
+
+/// Returns `(dst_port, tcp_payload_len)` for incoming IPv4/IPv6 TCP segments carrying payload.
+/// Used to preserve RX buffer headroom against smoltcp 0.12.0's `last_scaled_window` underflow.
+fn tcp_payload_dst_port(packet: &[u8]) -> Option<(u16, usize)> {
+    let version = packet.first()? >> 4;
+    let (ip_hdr, total_len) = match version {
+        4 => {
+            if packet.len() < 40 || packet[9] != 6 {
+                return None;
+            }
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl + 20 {
+                return None;
+            }
+            let total = usize::from(u16::from_be_bytes([packet[2], packet[3]])).min(packet.len());
+            (ihl, total)
+        }
+        6 => {
+            if packet.len() < 60 || packet[6] != 6 {
+                return None;
+            }
+            let plen = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+            (40, (40 + plen).min(packet.len()))
+        }
+        _ => return None,
+    };
+    let tcp = packet.get(ip_hdr..total_len)?;
+    if tcp.len() < 20 {
+        return None;
+    }
+    let tcp_hdr = usize::from(tcp[12] >> 4) * 4;
+    if tcp_hdr < 20 || tcp.len() <= tcp_hdr {
+        return None;
+    }
+    let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    Some((dst_port, tcp.len() - tcp_hdr))
+}
+
+fn push_coalesced(pending: &mut Vec<Bytes>, packet: Bytes) {
+    if let Some((dst_ip, src_port, dst_port, seq, ack)) = pure_ipv4_tcp_ack(&packet) {
+        for prev in pending.iter_mut().rev().take(16) {
+            if let Some((p_ip, p_sp, p_dp, p_seq, p_ack)) = pure_ipv4_tcp_ack(prev) {
+                if p_ip == dst_ip && p_sp == src_port && p_dp == dst_port && p_seq == seq {
+                    let delta = ack.wrapping_sub(p_ack);
+                    if delta > 0 && delta <= MAX_ACK_COALESCE_BYTES {
+                        *prev = packet;
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    pending.push(packet);
+}
+
+/// Returns true for DNS (UDP/53) and TCP handshake/control segments (SYN/FIN/RST or pure ACK)
+/// so new connects and probes are never queued behind bulk upload frames.
+fn is_control_tx_packet(packet: &[u8]) -> bool {
+    let Some(ip) = packet.get(2..) else {
+        return false;
+    };
+    let Some(version) = ip.first().map(|b| b >> 4) else {
+        return false;
+    };
+    let (proto, l4) = match version {
+        4 => {
+            if ip.len() < 20 {
+                return false;
+            }
+            let ihl = usize::from(ip[0] & 0x0f) * 4;
+            if ihl < 20 || ip.len() < ihl {
+                return false;
+            }
+            (ip[9], &ip[ihl..])
+        }
+        6 => {
+            if ip.len() < 40 {
+                return false;
+            }
+            (ip[6], &ip[40..])
+        }
+        _ => return false,
+    };
+    match proto {
+        17 => {
+            if l4.len() < 8 {
+                return false;
+            }
+            let src = u16::from_be_bytes([l4[0], l4[1]]);
+            let dst = u16::from_be_bytes([l4[2], l4[3]]);
+            src == 53 || dst == 53
+        }
+        6 => {
+            if l4.len() < 20 {
+                return false;
+            }
+            let flags = l4[13];
+            let hdr = usize::from(l4[12] >> 4) * 4;
+            // SYN, FIN, RST, or zero-payload ACK
+            (flags & 0x07) != 0 || l4.len() <= hdr
+        }
+        _ => false,
+    }
+}
+
 struct Link {
     input: std::collections::VecDeque<bytes::Bytes>,
     output: mpsc::Sender<Bytes>,
+    pending_tx: Vec<Bytes>,
     scratch: BytesMut,
 }
+impl Link {
+    fn flush(&mut self) {
+        if self.pending_tx.is_empty() {
+            return;
+        }
+        // Prioritize control packets (SYN, DNS, ACKs) ahead of bulk data.
+        let mut deferred = Vec::new();
+        let mut control = Vec::new();
+        let mut bulk = Vec::new();
+        for packet in self.pending_tx.drain(..) {
+            if is_control_tx_packet(&packet) {
+                control.push(packet);
+            } else {
+                bulk.push(packet);
+            }
+        }
+        for packet in control.into_iter().chain(bulk) {
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(pkt)) = self.output.try_send(packet) {
+                deferred.push(pkt);
+            }
+        }
+        self.pending_tx = deferred;
+    }
+}
 struct Rx(bytes::Bytes);
-struct Tx<'a>(mpsc::Permit<'a, Bytes>, &'a mut BytesMut);
+struct Tx<'a>(&'a mut Vec<Bytes>, &'a mut BytesMut);
 impl phy::RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         f(&self.0)
@@ -35,7 +180,7 @@ impl phy::TxToken for Tx<'_> {
         self.1.resize(len + 2, 0);
         let mut packet = self.1.split();
         let r = f(&mut packet[2..]);
-        self.0.send(packet.freeze());
+        push_coalesced(self.0, packet.freeze());
         r
     }
 }
@@ -49,11 +194,18 @@ impl Device for Link {
         c
     }
     fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
-        let permit = self.output.try_reserve().ok()?;
-        Some((Rx(self.input.pop_front()?), Tx(permit, &mut self.scratch)))
+        // Reserve headroom in `output` so socket_egress can always emit TCP ACKs.
+        let headroom = (self.output.max_capacity() / 16).min(64);
+        if self.output.capacity() <= self.pending_tx.len() + headroom {
+            return None;
+        }
+        Some((Rx(self.input.pop_front()?), Tx(&mut self.pending_tx, &mut self.scratch)))
     }
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        Some(Tx(self.output.try_reserve().ok()?, &mut self.scratch))
+        if self.output.capacity() <= self.pending_tx.len() {
+            return None;
+        }
+        Some(Tx(&mut self.pending_tx, &mut self.scratch))
     }
 }
 fn reply(code: u8) -> [u8; 10] {
@@ -84,6 +236,8 @@ enum LocalProtocol {
 }
 
 struct Client {
+    bulk_target: Option<String>,
+    tcp_started: Option<std::time::Instant>,
     stream: TcpStream,
     protocol: LocalProtocol,
 }
@@ -156,6 +310,8 @@ async fn negotiate(mut s: TcpStream) -> Result<(Client, Target, u16)> {
         };
         return Ok((
             Client {
+                bulk_target: None,
+                tcp_started: None,
                 stream: s,
                 protocol,
             },
@@ -193,6 +349,8 @@ async fn negotiate(mut s: TcpStream) -> Result<(Client, Target, u16)> {
     let port = s.read_u16().await?;
     Ok((
         Client {
+            bulk_target: None,
+            tcp_started: None,
             stream: s,
             protocol: LocalProtocol::Socks,
         },
@@ -201,7 +359,8 @@ async fn negotiate(mut s: TcpStream) -> Result<(Client, Target, u16)> {
     ))
 }
 const DEFAULT_RX: usize = 384 * 1024;
-const TX_SIZE: usize = 128 * 1024;
+const TX_SIZE: usize = 256 * 1024;
+const SCALE_RETRIES: u8 = 2;
 const BULK_RX: usize = 4 << 20;
 const MAX_BULK: usize = 6;
 const MAX_OTHER_BULK: usize = 2;
@@ -296,19 +455,77 @@ impl RxPool {
 // This limits setup only. Established streams share the normal ACK clock.
 const SYN_BATCH: usize = 5;
 const SYN_INTERVAL: Duration = Duration::from_millis(35);
+// Read only SYN-ACK options. smoltcp still validates and accepts the handshake;
+// a window scale of zero is a valid offer and differs from an absent option.
+fn syn_scale(packet: &[u8]) -> Option<(u16, bool)> {
+    use smoltcp::wire::{Ipv4Packet, TcpPacket, TcpRepr};
+    if packet.get(9) != Some(&6) || packet.first()? >> 4 != 4 {
+        return None;
+    }
+    let ip = Ipv4Packet::new_checked(packet).ok()?;
+    if ip.payload().get(13)? & 0x12 != 0x12 {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    let repr = TcpRepr::parse(
+        &tcp,
+        &ip.src_addr().into(),
+        &ip.dst_addr().into(),
+        &Default::default(),
+    )
+    .ok()?;
+    Some((repr.dst_port, repr.window_scale.is_some()))
+}
+
+fn dial(
+    pool: &mut RxPool,
+    sockets: &mut SocketSet<'_>,
+    iface: &mut Interface,
+    next_port: &mut u16,
+    class: RxClass,
+    addr: IpAddress,
+    port: u16,
+) -> Option<SocketHandle> {
+    let handle = pool.add(sockets, class);
+    let socket = sockets.get_mut::<tcp::Socket>(handle);
+    socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
+    socket.set_nagle_enabled(false);
+    socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(2)));
+    *next_port = next_port.checked_add(1).unwrap_or(49152);
+    if socket
+        .connect(iface.context(), (addr, port), *next_port)
+        .is_err()
+    {
+        pool.remove(sockets, handle);
+        return None;
+    }
+    Some(handle)
+}
+const MAX_SYN_RETRIES: u8 = 4;
+const FAST_SYN_RETRY_MS: u64 = 300;
+const PUMP_SLICE_BYTES: usize = 256 * 1024;
+
 struct Flow {
+    retry_pending: bool,
+    scale_attempts: u8,
+    syn_retries: u8,
+    syn_ms: Option<u128>,
+    low_rx_logged: bool,
+    scale_trial: Option<(SocketHandle, std::time::Instant)>,
     class: RxClass,
     original: Option<SocketHandle>,
     alternatives: std::vec::IntoIter<IpAddress>,
+    target_addr: IpAddress,
     port: u16,
     client: Client,
     handle: SocketHandle,
     started: std::time::Instant,
+    last_dial: std::time::Instant,
     sent: Option<usize>,
     closing: Option<std::time::Instant>,
 }
 impl Flow {
-    fn pump(&mut self, s: &mut tcp::Socket, stats: &Stats) -> bool {
+    fn pump(&mut self, s: &mut tcp::Socket, stats: &Stats, active_flows: usize) -> bool {
         if !s.is_active() && self.sent.is_none() && !s.can_recv() {
             return false;
         }
@@ -347,12 +564,39 @@ impl Flow {
                     Err(_) => return false,
                 }
             }
+            if let Some(start) = self.client.tcp_started.take() {
+                let elapsed = start.elapsed();
+                let syn_ms = self.syn_ms.unwrap_or(elapsed.as_millis());
+                if elapsed >= Duration::from_millis(500) {
+                    log::info!(
+                        "In-tunnel TCP CONNECT took {} ms after DNS (syn_ms={}, syn_retries={}, wscale_retries={}, active_flows={})",
+                        elapsed.as_millis(),
+                        syn_ms,
+                        self.syn_retries,
+                        self.scale_attempts,
+                        active_flows
+                    );
+                }
+            }
             self.sent = None;
         }
-        if s.can_recv() {
+        if !self.low_rx_logged && s.recv_capacity() - s.recv_queue() <= u16::MAX as usize {
+            if let Some(host) = &self.client.bulk_target {
+                log::warn!(
+                    "{host} TCP low RX space: {} bytes free of {}",
+                    s.recv_capacity() - s.recv_queue(),
+                    s.recv_capacity()
+                );
+                self.low_rx_logged = true;
+            }
+        }
+        let mut rx_budget = PUMP_SLICE_BYTES;
+        while s.can_recv() && rx_budget > 0 {
             let mut failed = false;
+            let mut wrote = 0usize;
             let _ = s.recv(|buf| match self.client.stream.try_write(buf) {
                 Ok(n) => {
+                    wrote = n;
                     stats.down.fetch_add(n as u64, Ordering::Relaxed);
                     (n, ())
                 }
@@ -368,12 +612,19 @@ impl Flow {
                 s.abort();
                 return false;
             }
+            if wrote == 0 {
+                break;
+            }
+            rx_budget = rx_budget.saturating_sub(wrote);
         }
-        if s.can_send() {
+        let mut tx_budget = PUMP_SLICE_BYTES;
+        while s.can_send() && tx_budget > 0 {
             let mut end = false;
             let mut reset = false;
+            let mut read = 0usize;
             let _ = s.send(|buf| match self.client.read_payload(buf) {
                 Ok(n) => {
+                    read = n;
                     stats.up.fetch_add(n as u64, Ordering::Relaxed);
                     end = n == 0;
                     (n, ())
@@ -392,8 +643,13 @@ impl Flow {
             }
             if end {
                 self.closing = Some(std::time::Instant::now());
-                s.close()
+                s.close();
+                break;
             }
+            if read == 0 {
+                break;
+            }
+            tx_budget = tx_budget.saturating_sub(read);
         }
         if !s.may_recv() {
             self.closing.get_or_insert_with(std::time::Instant::now);
@@ -405,10 +661,10 @@ impl Flow {
 }
 struct Lookup {
     client: Client,
-    query: dns::QueryHandle,
+    queries: [Option<dns::QueryHandle>; 2],
     port: u16,
     name: String,
-    backup: bool,
+    backup_started: bool,
     started: std::time::Instant,
 }
 pub async fn run(
@@ -416,12 +672,24 @@ pub async fn run(
     config: &Config,
     stats: &Stats,
     tx: mpsc::Sender<Bytes>,
+    rx: mpsc::Receiver<bytes::Bytes>,
+) -> Result<()> {
+    run_with_tick(listener, config, stats, tx, rx, Duration::from_millis(1)).await
+}
+
+pub(super) async fn run_with_tick(
+    listener: &TcpListener,
+    config: &Config,
+    stats: &Stats,
+    tx: mpsc::Sender<Bytes>,
     mut rx: mpsc::Receiver<bytes::Bytes>,
+    tick: Duration,
 ) -> Result<()> {
     let ip = config.ipv4;
     let mut link = Link {
         input: Default::default(),
         output: tx,
+        pending_tx: Vec::with_capacity(64),
         scratch: BytesMut::new(),
     };
     let epoch = std::time::Instant::now();
@@ -449,108 +717,226 @@ pub async fn run(
     let mut sockets = SocketSet::new(vec![]);
     let dns_id = sockets.add(dns::Socket::new(&[IpAddress::v4(1, 1, 1, 1)], vec![]));
     let backup_id = sockets.add(dns::Socket::new(&[IpAddress::v4(1, 0, 0, 1)], vec![]));
+    struct PendingConnect {
+        client: Client,
+        alternatives: std::vec::IntoIter<IpAddress>,
+        port: u16,
+        original: Option<SocketHandle>,
+        class: RxClass,
+        syn_retries: u8,
+        started: Option<std::time::Instant>,
+    }
     let mut handshakes = JoinSet::new();
     let mut flows: Vec<Flow> = vec![];
     let mut queries: Vec<Lookup> = vec![];
-    let mut pending = std::collections::VecDeque::new();
+    let mut pending: std::collections::VecDeque<PendingConnect> = std::collections::VecDeque::new();
     let mut batch_start = epoch;
     let mut started = 0;
     let mut retiring = Vec::new();
+    let mut scales = Vec::new();
+    let mut wscale_cooldown_until: Option<std::time::Instant> = None;
     let mut next_port = 49152
         + (std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), ip)
             as u16
             % 16384);
     loop {
         tokio::select! {
-            accepted = listener.accept(), if handshakes.len() + flows.len() + queries.len() + pending.len() < 96 => {
-                let (client, _) = accepted?;
-                handshakes.spawn(timeout(Duration::from_secs(8), negotiate(client)));
+            accepted = listener.accept(), if handshakes.len() + flows.len() + queries.len() + pending.len() < 128 => {
+                match accepted {
+                    Ok((client, _)) => {
+                        handshakes.spawn(timeout(Duration::from_secs(8), negotiate(client)));
+                    }
+                    Err(e) => {
+                        log::warn!("Proxy listener accept error: {e}");
+                    }
+                }
             }
             Some(result) = handshakes.join_next(), if !handshakes.is_empty() => {
                 match result {
                     Err(e) => log::error!("Proxy negotiation task failed: {e}"),
                     Ok(Err(_)) => log::warn!("Proxy handshake timeout after 8s"),
                     Ok(Ok(Err(e))) => log::warn!("Proxy handshake failed: {e:#}"),
-                    Ok(Ok(Ok((client, target, port)))) => match target {
-                        Target::Ip(addr) => pending.push_back((client,vec![addr].into_iter(),port,None,RxClass::Other)),
+                    Ok(Ok(Ok((mut client, target, port)))) => match target {
+                        Target::Ip(addr) => {
+                            client.bulk_target = Some("IP".into());
+                            pending.push_back(PendingConnect {
+                                client,
+                                alternatives: vec![addr].into_iter(),
+                                port,
+                                original: None,
+                                class: RxClass::Other,
+                                syn_retries: 0,
+                                started: None,
+                            });
+                        },
                         Target::Name(name) => {
+                            if RxClass::for_name(&name) == RxClass::Media {
+                                client.bulk_target = Some(name.escape_default().to_string());
+                            }
                             let dns = sockets.get_mut::<dns::Socket>(dns_id);
                             match dns.start_query(iface.context(), &name, DnsQueryType::A) {
-                                Ok(q) => queries.push(Lookup{client,query:q,port,name,backup:false,started:std::time::Instant::now()}),
+                                Ok(q) => queries.push(Lookup{client,queries:[Some(q),None],port,name,backup_started:false,started:std::time::Instant::now()}),
                                 Err(_) => { client.fail(4, "DNS query setup failed"); }
                             }
                         }
                     }
                 }
             }
-            packet = rx.recv(), if link.input.is_empty() => {
+            packet = rx.recv(), if link.input.len() < 128 => {
                 link.input.push_back(packet.context("tunnel closed")?);
-                while link.input.len()<64 {
-                    let Ok(next)=rx.try_recv() else{break};
+                while link.input.len() < 128 {
+                    let Ok(next) = rx.try_recv() else { break };
                     link.input.push_back(next);
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(1)),
+            // Wake on browser requests and HTTP/2 flow-control updates, even
+            // when the peer is waiting and no tunnel packet will wake us.
+            // Only watch writable streams with bytes left to drain. An idle
+            // loopback stream is almost always writable.
+            _ = std::future::poll_fn(|cx| {
+                for f in &flows {
+                    if f.sent.is_some() {
+                        continue;
+                    }
+                    let tcp = sockets.get::<tcp::Socket>(f.handle);
+                    let stream = &f.client.stream;
+                    if (tcp.can_recv() && stream.poll_write_ready(cx).is_ready())
+                        || (tcp.can_send() && stream.poll_read_ready(cx).is_ready())
+                    {
+                        return std::task::Poll::Ready(());
+                    }
+                }
+                std::task::Poll::Pending
+            }), if !flows.is_empty() => {}
+            _ = tokio::time::sleep(tick),
                 if !pending.is_empty() || !flows.is_empty() || !queries.is_empty() || !link.input.is_empty() => {}
         }
+        // Preserve RX headroom so smoltcp 0.12.0's `last_scaled_window()` can never
+        // underflow (`last_ack + last_win - next_ack`) when a client pauses reading.
+        if !link.input.is_empty() && !flows.is_empty() {
+            let mut budgets: Vec<(u16, usize, usize)> = Vec::new();
+            for f in &flows {
+                let s = sockets.get::<tcp::Socket>(f.handle);
+                let cap = s.recv_capacity();
+                let free = cap.saturating_sub(s.recv_queue());
+                let min_free = (cap / 16).clamp(32 * 1024, 64 * 1024);
+                if free < min_free + 160 * 1024 {
+                    if let Some(local) = s.local_endpoint() {
+                        budgets.push((local.port, free, min_free));
+                    }
+                }
+            }
+            if !budgets.is_empty() {
+                link.input.retain(|pkt| {
+                    let Some((dst_port, payload_len)) = tcp_payload_dst_port(pkt) else {
+                        return true;
+                    };
+                    if let Some((_, free, min_free)) = budgets.iter_mut().find(|(p, _, _)| *p == dst_port) {
+                        if *free < *min_free + payload_len {
+                            return false;
+                        }
+                        *free -= payload_len;
+                    }
+                    true
+                });
+            }
+        }
+        scales.clear();
+        scales.extend(link.input.iter().filter_map(|packet| syn_scale(packet)));
         iface.poll(now(), &mut link, &mut sockets);
+        link.flush();
         for i in (0..queries.len()).rev() {
             let q = &mut queries[i];
-            let dns = sockets.get_mut::<dns::Socket>(if q.backup { backup_id } else { dns_id });
-            if connect_cancelled(&q.client.stream) {
-                dns.cancel_query(q.query);
-                queries.swap_remove(i);
+            let elapsed = q.started.elapsed();
+            let cancelled = connect_cancelled(&q.client.stream);
+            let mut answer = None;
+            for (index, resolver) in [dns_id, backup_id].into_iter().enumerate() {
+                let Some(handle) = q.queries[index] else {
+                    continue;
+                };
+                let dns = sockets.get_mut::<dns::Socket>(resolver);
+                match dns.get_query_result(handle) {
+                    Err(dns::GetQueryResultError::Pending) => continue,
+                    Ok(addrs) if !addrs.is_empty() => {
+                        answer = Some((index, addrs));
+                    }
+                    _ => {}
+                }
+                // get_query_result frees completed queries, including failures.
+                q.queries[index] = None;
+                if answer.is_some() {
+                    break;
+                }
+            }
+            // A late primary is still useful, especially after a TCP stall on H2.
+            // Keep both handles live for smoltcp's 1 s UDP retransmission.
+            if !cancelled && answer.is_none() && elapsed < Duration::from_secs(4) {
+                if !q.backup_started
+                    && (q.queries[0].is_none() || elapsed >= Duration::from_millis(350))
+                {
+                    q.backup_started = true;
+                    q.queries[1] = sockets
+                        .get_mut::<dns::Socket>(backup_id)
+                        .start_query(iface.context(), &q.name, DnsQueryType::A)
+                        .ok();
+                }
+                if q.queries.iter().any(Option::is_some) {
+                    continue;
+                }
+            }
+            let q = queries.swap_remove(i);
+            for (handle, resolver) in q.queries.into_iter().zip([dns_id, backup_id]) {
+                if let Some(handle) = handle {
+                    sockets
+                        .get_mut::<dns::Socket>(resolver)
+                        .cancel_query(handle);
+                }
+            }
+            if cancelled {
                 continue;
             }
-            let result = dns.get_query_result(q.query);
-            if matches!(result, Err(dns::GetQueryResultError::Pending)) {
-                let budget = if q.backup { 1600 } else { 350 };
-                if q.started.elapsed() < Duration::from_millis(budget) {
-                    continue;
+            if let Some((resolver, addrs)) = answer {
+                if q.backup_started || q.name.eq_ignore_ascii_case("www.youtube.com") {
+                    log::info!(
+                        "Tunnel DNS completed in {} ms (resolver {})",
+                        elapsed.as_millis(),
+                        resolver + 1
+                    );
                 }
-                dns.cancel_query(q.query);
-            }
-            if let Ok(addrs) = result {
-                if !addrs.is_empty() {
-                    let ips = addrs.into_iter().collect::<Vec<_>>();
-                    let q = queries.swap_remove(i);
-                    pending.push_back((
-                        q.client,
-                        ips.into_iter(),
-                        q.port,
-                        None,
-                        RxClass::for_name(&q.name),
-                    ));
-                    continue;
+                let class = RxClass::for_name(&q.name);
+                let entry = PendingConnect {
+                    client: q.client,
+                    alternatives: addrs.into_iter().collect::<Vec<_>>().into_iter(),
+                    port: q.port,
+                    original: None,
+                    class,
+                    syn_retries: 0,
+                    started: None,
+                };
+                if class == RxClass::Metadata {
+                    pending.push_front(entry);
+                } else {
+                    pending.push_back(entry);
                 }
+            } else {
+                q.client.fail(4, "tunnel DNS failed or timed out");
             }
-            // Both resolvers use the tunnel. Never fall back to the host resolver.
-            if !q.backup {
-                if let Ok(id) = sockets.get_mut::<dns::Socket>(backup_id).start_query(
-                    iface.context(),
-                    &q.name,
-                    DnsQueryType::A,
-                ) {
-                    q.query = id;
-                    q.backup = true;
-                    q.started = std::time::Instant::now();
-                    continue;
-                }
-            }
-            queries
-                .swap_remove(i)
-                .client
-                .fail(4, "tunnel DNS failed or timed out");
         }
         // Retry a different A record only before reporting SOCKS success.
         for i in (0..flows.len()).rev() {
             let f = &mut flows[i];
             if f.sent == Some(0) && connect_cancelled(&f.client.stream) {
+                if let Some((trial, _)) = f.scale_trial {
+                    pool.remove(&mut sockets, trial);
+                }
                 pool.remove(&mut sockets, f.handle);
                 if let Some(first) = f.original {
                     pool.remove(&mut sockets, first);
                 }
                 flows.swap_remove(i);
+                continue;
+            }
+            if f.scale_trial.is_some() {
                 continue;
             }
             // Allow a delayed first SYN-ACK to win while trying another A record.
@@ -571,13 +957,21 @@ pub async fn run(
                     f.original = None;
                 }
             }
-            if f.sent != Some(0) || f.alternatives.len() == 0 {
+            if f.sent != Some(0) {
                 continue;
             }
             let socket = sockets.get::<tcp::Socket>(f.handle);
+            if socket.state() != tcp::State::SynSent && f.syn_ms.is_none() {
+                f.syn_ms = f.client.tcp_started.map(|s| s.elapsed().as_millis());
+            }
+            let has_alt = f.alternatives.len() > 0;
+            let can_retry_syn = has_alt || f.syn_retries < MAX_SYN_RETRIES;
+            if !can_retry_syn {
+                continue;
+            }
             if !socket.is_active()
                 || (socket.state() == tcp::State::SynSent
-                    && f.started.elapsed() >= Duration::from_millis(480))
+                    && f.last_dial.elapsed() >= Duration::from_millis(FAST_SYN_RETRY_MS))
             {
                 let f = flows.swap_remove(i);
                 let original = if f.original.is_none() && socket.is_active() {
@@ -586,14 +980,159 @@ pub async fn run(
                     pool.remove(&mut sockets, f.handle);
                     f.original
                 };
-                pending.push_back((f.client, f.alternatives, f.port, original, f.class));
+                let alternatives = if has_alt {
+                    f.alternatives
+                } else {
+                    vec![f.target_addr].into_iter()
+                };
+                let entry = PendingConnect {
+                    client: f.client,
+                    alternatives,
+                    port: f.port,
+                    original,
+                    class: f.class,
+                    syn_retries: f.syn_retries.saturating_add(1),
+                    started: Some(f.started),
+                };
+                if f.class == RxClass::Metadata {
+                    pending.push_front(entry);
+                } else {
+                    pending.push_back(entry);
+                }
             }
         }
         if batch_start.elapsed() >= SYN_INTERVAL {
             started = 0;
         }
+        // Only before CONNECT success: if the peer declined scaling, a 64 KiB
+        // window limits a 25 ms path to ~21 Mbps regardless of QUIC's cwnd.
+        // Retain the original until a scaled connection wins. Remember a
+        // declined offer across polls when the current SYN batch is full.
+        let negotiated = |socket: &tcp::Socket<'_>| {
+            let local = socket.local_endpoint()?;
+            scales
+                .iter()
+                .find(|(port, _)| *port == local.port)
+                .map(|(_, scaled)| *scaled)
+        };
+        for f in &mut flows {
+            let Some(host) = &f.client.bulk_target else {
+                continue;
+            };
+            if f.sent != Some(0) || f.original.is_some() {
+                continue;
+            }
+            let current = sockets.get::<tcp::Socket>(f.handle);
+            if let Some((trial, since)) = f.scale_trial {
+                let other = sockets.get::<tcp::Socket>(trial);
+                if other.state() == tcp::State::SynSent
+                    // Allow smoltcp's first SYN retransmission (~700 ms).
+                    && since.elapsed() < Duration::from_millis(1100)
+                    && current.is_active()
+                {
+                    continue;
+                }
+                let result = (other.state() == tcp::State::Established)
+                    .then(|| negotiated(other))
+                    .flatten();
+                let scaled = result == Some(true);
+                if result == Some(false) {
+                    log::warn!(
+                        "{host} alternate {:?} omitted WSCALE (attempt {}/{SCALE_RETRIES})",
+                        other.remote_endpoint(),
+                        f.scale_attempts
+                    );
+                }
+                let discard = if scaled || (!current.is_active() && other.is_active()) {
+                    std::mem::replace(&mut f.handle, trial)
+                } else {
+                    trial
+                };
+                f.retry_pending = result == Some(false)
+                    && f.scale_attempts < SCALE_RETRIES
+                    && current.is_active();
+                sockets.get_mut::<tcp::Socket>(discard).abort();
+                retiring.push(discard);
+                f.scale_trial = None;
+                if !f.retry_pending {
+                    if scaled {
+                        log::info!("{host} WSCALE restored on attempt {}", f.scale_attempts);
+                    } else {
+                        wscale_cooldown_until =
+                            Some(std::time::Instant::now() + Duration::from_secs(15));
+                        log::warn!(
+                            "{host} WSCALE retry unsuccessful, keeping available connection (15s retry cooldown)"
+                        );
+                    }
+                    continue;
+                }
+            }
+            let current = sockets.get::<tcp::Socket>(f.handle);
+            if current.state() != tcp::State::Established {
+                f.retry_pending = false;
+                continue;
+            }
+            let Some(remote) = current.remote_endpoint() else {
+                continue;
+            };
+            if !f.retry_pending {
+                match negotiated(current) {
+                    Some(false) => {
+                        if wscale_cooldown_until
+                            .is_some_and(|until| std::time::Instant::now() < until)
+                        {
+                            log::debug!("{host} {remote} omitted WSCALE during cooldown, keeping connection");
+                            continue;
+                        }
+                        log::warn!("{host} {remote} omitted WSCALE; TCP RX limited to 65535 bytes, retrying before CONNECT");
+                        f.retry_pending = true;
+                    }
+                    Some(true) if f.class == RxClass::Media => {
+                        log::info!(
+                            "{host} {remote} WSCALE negotiated, RX={} TX={}",
+                            current.recv_capacity(),
+                            current.send_capacity()
+                        );
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+            if started >= SYN_BATCH {
+                continue;
+            }
+            f.retry_pending = false;
+            // RxPool also provides scaled overflow sockets when all bulk slots are busy.
+            let addr = f.alternatives.next().unwrap_or(remote.addr);
+            if let Some(trial) = dial(
+                &mut pool,
+                &mut sockets,
+                &mut iface,
+                &mut next_port,
+                f.class,
+                addr,
+                f.port,
+            ) {
+                if started == 0 {
+                    batch_start = std::time::Instant::now();
+                }
+                started += 1;
+                f.scale_attempts += 1;
+                f.scale_trial = Some((trial, std::time::Instant::now()));
+            } else {
+                log::warn!("{host} WSCALE retry setup failed");
+            }
+        }
         while started < SYN_BATCH {
-            let Some((client, mut alternatives, port, original, class)) = pending.pop_front()
+            let Some(PendingConnect {
+                mut client,
+                mut alternatives,
+                port,
+                original,
+                class,
+                syn_retries,
+                started: flow_started,
+            }) = pending.pop_front()
             else {
                 break;
             };
@@ -610,38 +1149,50 @@ pub async fn run(
                 batch_start = std::time::Instant::now();
             }
             started += 1;
-            let handle = pool.add(&mut sockets, class);
-            let socket = sockets.get_mut::<tcp::Socket>(handle);
-            socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
-            socket.set_nagle_enabled(false);
-            socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(2)));
-            next_port = next_port.checked_add(1).unwrap_or(49152);
-            if socket
-                .connect(iface.context(), (addr, port), next_port)
-                .is_err()
-            {
-                pool.remove(&mut sockets, handle);
+            let Some(handle) = dial(
+                &mut pool,
+                &mut sockets,
+                &mut iface,
+                &mut next_port,
+                class,
+                addr,
+                port,
+            ) else {
                 if let Some(first) = original {
                     pool.remove(&mut sockets, first);
                 }
                 client.fail(5, "TCP connect setup failed");
                 continue;
-            }
+            };
+            let now_instant = std::time::Instant::now();
+            client.tcp_started.get_or_insert(now_instant);
             flows.push(Flow {
+                retry_pending: false,
+                scale_attempts: 0,
+                syn_retries,
+                syn_ms: None,
+                low_rx_logged: false,
+                scale_trial: None,
                 original,
                 alternatives,
+                target_addr: addr,
                 port,
                 client,
                 handle,
                 class,
-                started: std::time::Instant::now(),
+                started: flow_started.unwrap_or(now_instant),
+                last_dial: now_instant,
                 sent: Some(0),
                 closing: None,
             });
         }
+        let active_flows = flows.len();
         flows.retain_mut(|f| {
+            if f.retry_pending || f.scale_trial.is_some() {
+                return true;
+            }
             let socket = sockets.get_mut::<tcp::Socket>(f.handle);
-            if f.pump(socket, stats) {
+            if f.pump(socket, stats, active_flows) {
                 true
             } else {
                 if let Some(first) = f.original {
@@ -653,6 +1204,7 @@ pub async fn run(
             }
         });
         iface.poll_egress(now(), &mut link, &mut sockets);
+        link.flush();
         for handle in retiring.drain(..) {
             pool.remove(&mut sockets, handle);
         }
@@ -771,5 +1323,43 @@ mod rx_tests {
         f.open(RxClass::Media, 1 << 20);
         f.pool.remove(&mut f.sockets, bulk);
         f.open(RxClass::Media, 4 << 20);
+    }
+
+    fn make_tcp_pkt(dst_ip: [u8; 4], sp: u16, dp: u16, seq: u32, ack: u32, flags: u8, extra: usize) -> Bytes {
+        let mut buf = vec![0u8; 42 + extra];
+        buf[2] = 0x45;
+        buf[11] = 6;
+        buf[18..22].copy_from_slice(&dst_ip);
+        buf[22..24].copy_from_slice(&sp.to_be_bytes());
+        buf[24..26].copy_from_slice(&dp.to_be_bytes());
+        buf[26..30].copy_from_slice(&seq.to_be_bytes());
+        buf[30..34].copy_from_slice(&ack.to_be_bytes());
+        buf[34] = 0x50;
+        buf[35] = flags;
+        Bytes::from(buf)
+    }
+
+    #[test]
+    fn pure_ack_coalescing_keeps_dupacks_flags_and_bounds_span() {
+        let mut q = Vec::new();
+        // Advancing pure ACKs coalesce in place.
+        push_coalesced(&mut q, make_tcp_pkt([1, 2, 3, 4], 50000, 443, 10, 1000, 0x10, 0));
+        push_coalesced(&mut q, make_tcp_pkt([1, 2, 3, 4], 50000, 443, 10, 2220, 0x10, 0));
+        push_coalesced(&mut q, make_tcp_pkt([1, 2, 3, 4], 50000, 443, 10, 4660, 0x10, 0));
+        assert_eq!(q.len(), 1);
+        assert_eq!(pure_ipv4_tcp_ack(&q[0]).unwrap().4, 4660);
+
+        // Duplicate ACKs (delta == 0) are preserved for TCP fast retransmit.
+        push_coalesced(&mut q, make_tcp_pkt([1, 2, 3, 4], 50000, 443, 10, 4660, 0x10, 0));
+        assert_eq!(q.len(), 2);
+
+        // Large ACK jumps (> 32 KiB) start a fresh ACK to keep slow-start healthy.
+        push_coalesced(&mut q, make_tcp_pkt([1, 2, 3, 4], 50000, 443, 10, 4660 + 40_000, 0x10, 0));
+        assert_eq!(q.len(), 3);
+
+        // Non-ACK flags (FIN/PSH) and payload packets are never coalesced.
+        push_coalesced(&mut q, make_tcp_pkt([1, 2, 3, 4], 50000, 443, 10, 4660 + 41_000, 0x18, 0));
+        push_coalesced(&mut q, make_tcp_pkt([1, 2, 3, 4], 50000, 443, 10, 4660 + 42_000, 0x10, 12));
+        assert_eq!(q.len(), 5);
     }
 }

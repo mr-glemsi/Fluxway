@@ -206,6 +206,9 @@ async fn h3(c: &Config) -> Result<H3> {
         Congestion::Bbrv3 => transport
             // Quinn reports a single send timestamp for an entire GSO batch.
             .enable_segmentation_offload(false)
+            // Tolerate minor UDP reordering/jitter on anycast paths without spurious loss events.
+            .packet_threshold(10)
+            .time_threshold(1.35)
             .congestion_controller_factory(Arc::new(cc::Factory)),
         Congestion::Reno => {
             transport.congestion_controller_factory(Arc::new(NewRenoConfig::default()))
@@ -273,26 +276,65 @@ async fn h3(c: &Config) -> Result<H3> {
 }
 impl H3 {
     async fn run(mut self, input: Input, mut out: Output) -> Result<()> {
-        loop {
-            tokio::select! {
-                data = self.conn.read_datagram() => {
-                    let mut data = data?;
-                    if take_int(&mut data) == Some(0) && take_int(&mut data) == Some(0) {
-                        input.send(data).await?;
+        let conn_rx = self.conn.clone();
+        let conn_tx = self.conn.clone();
+        let rx_task = async move {
+            loop {
+                let mut data = match conn_rx.read_datagram().await {
+                    Ok(data) => data,
+                    Err(e) => {
+                        log::error!("H3 QUIC connection dropped while reading datagram: {e}");
+                        return Err(anyhow::Error::new(e).context("H3 read_datagram"));
                     }
-                }
-                packet = out.recv() => {
-                    let packet = packet.context("stack stopped")?;
-                    self.conn.send_datagram(packet)?;
-                }
-                chunk = self.response.read_chunk(16384,true) => {
-                    chunk?.context("H3 CONNECT ended")?;
-                }
-                chunk = self.peer_control.read_chunk(4096,true) => {
-                    chunk?.context("H3 control closed")?;
+                };
+                if take_int(&mut data) == Some(0) && take_int(&mut data) == Some(0) {
+                    input.send(data).await?;
                 }
             }
-        }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        };
+        let tx_task = async move {
+            let send_one = |packet: Bytes| -> Result<()> {
+                match conn_tx.send_datagram(packet) {
+                    Ok(()) => Ok(()),
+                    Err(quinn::SendDatagramError::TooLarge) => {
+                        log::warn!("H3 outgoing datagram exceeded max_datagram_size; dropping packet");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        log::error!("H3 QUIC connection dropped while sending datagram: {e}");
+                        Err(anyhow::Error::new(e).context("H3 send_datagram"))
+                    }
+                }
+            };
+            while let Some(first) = out.recv().await {
+                send_one(first)?;
+                for _ in 0..63 {
+                    match out.try_recv() {
+                        Ok(packet) => send_one(packet)?,
+                        Err(_) => break,
+                    }
+                }
+            }
+            Err::<(), anyhow::Error>(anyhow::anyhow!("stack stopped"))
+        };
+        let ctrl_task = async move {
+            loop {
+                tokio::select! {
+                    chunk = self.response.read_chunk(16384, true) => {
+                        chunk?.context("H3 CONNECT ended")?;
+                    }
+                    chunk = self.peer_control.read_chunk(4096, true) => {
+                        chunk?.context("H3 control closed")?;
+                    }
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(rx_task, tx_task, ctrl_task)?;
+        Ok(())
     }
 }
 fn take_int(b: &mut Bytes) -> Option<u64> {

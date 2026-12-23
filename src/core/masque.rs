@@ -62,10 +62,12 @@ impl MasqueManager {
         let json = fs::read_to_string(o.paths.config_json()).map_err(|e| e.to_string())?;
         // Apply overrides in memory without persisting another copy of the identity.
         let custom = o.custom_endpoint.trim();
-        let (endpoint, remote) = if !custom.is_empty() {
+        let (custom_ip, auto_h3_ip, remote) = if !custom.is_empty() {
             let (ip, port) = parse_endpoint(custom)?;
-            (Some(ip), port)
-        } else if !o.ipv6_enabled {
+            (Some(ip), None, port)
+        } else if !o.ipv6_enabled && (o.auto || o.protocol == ActiveProtocol::Http3) {
+            // Only auto-tune the H3 endpoint. Cloudflare's 162.159.198.1 does not
+            // serve the pinned WARP MASQUE SPKI on TCP/443 (H2 requires 162.159.198.2).
             let current = Config::from_json(&json, 0)
                 .map_err(|e| e.to_string())?
                 .h3_ip;
@@ -73,16 +75,16 @@ impl MasqueManager {
                 IpAddr::V4(ip) if OFFICIAL_MASQUE_ENDPOINTS.contains(&ip) => {
                     select_fastest_official_endpoint(ip).map(|(best, rtt, old)| {
                         o.logger.info(&format!(
-                            "Endpoint auto-tuned: {ip} ({old}ms) -> {best} ({rtt}ms)"
+                            "H3 endpoint auto-tuned: {ip} ({old}ms) -> {best} ({rtt}ms)"
                         ));
                         IpAddr::V4(best)
                     })
                 }
                 _ => None,
             };
-            (selected, None)
+            (None, selected, None)
         } else {
-            (None, None)
+            (None, None, None)
         };
         let mut engines = Vec::new();
         let mut force = if o.auto {
@@ -116,10 +118,7 @@ impl MasqueManager {
                     c.h2_ip = Some(ip);
                 }
             }
-            if let Some(ip) = endpoint {
-                c.h3_ip = ip;
-                c.h2_ip = Some(ip);
-            }
+            apply_endpoint_overrides(&mut c, custom_ip, auto_h3_ip);
             let handle = fluxway_masque::start(c).map_err(|e| format!("{e:#}"))?;
             force = handle.protocol();
             engines.push(handle);
@@ -256,6 +255,15 @@ pub fn parse_endpoint(input: &str) -> Result<(IpAddr, Option<u16>), String> {
     Err("Endpoint must be IP or IP:Port".to_string())
 }
 
+fn apply_endpoint_overrides(c: &mut Config, custom_ip: Option<IpAddr>, auto_h3_ip: Option<IpAddr>) {
+    if let Some(ip) = custom_ip {
+        c.h3_ip = ip;
+        c.h2_ip = Some(ip);
+    } else if let Some(ip) = auto_h3_ip {
+        c.h3_ip = ip;
+    }
+}
+
 const OFFICIAL_MASQUE_ENDPOINTS: &[Ipv4Addr] = &[
     Ipv4Addr::new(162, 159, 198, 1),
     Ipv4Addr::new(162, 159, 198, 2),
@@ -315,6 +323,30 @@ mod tests {
         for invalid in ["127.0.0.1:0", "[::1]:65536", "invalid", "[::1"] {
             assert!(parse_endpoint(invalid).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_tuned_h3_endpoint_never_overwrites_h2_endpoint() -> Result<(), String> {
+        let sample = r#"{
+            "private_key": "AAAA",
+            "endpoint_pub_key": "BBBB",
+            "ipv4": "172.16.0.2",
+            "endpoint_v4": "162.159.198.2",
+            "endpoint_h2_v4": "162.159.198.2"
+        }"#;
+        let mut cfg = Config::from_json(sample, 0).map_err(|e| e.to_string())?;
+        let h3_fast = IpAddr::V4(Ipv4Addr::new(162, 159, 198, 1));
+        let h2_official = IpAddr::V4(Ipv4Addr::new(162, 159, 198, 2));
+        apply_endpoint_overrides(&mut cfg, None, Some(h3_fast));
+        assert_eq!(cfg.h3_ip, h3_fast);
+        assert_eq!(cfg.h2_ip, Some(h2_official));
+
+        // Explicit custom endpoint still overrides both.
+        let custom = IpAddr::V4(Ipv4Addr::new(162, 159, 198, 2));
+        apply_endpoint_overrides(&mut cfg, Some(custom), Some(h3_fast));
+        assert_eq!(cfg.h3_ip, custom);
+        assert_eq!(cfg.h2_ip, Some(custom));
         Ok(())
     }
 }

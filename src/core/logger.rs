@@ -101,6 +101,7 @@ fn file_entry(level: &str, message: &str) -> String {
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
         metadata.target().starts_with("fluxway::")
+            || metadata.target() == "fluxway_masque"
             || metadata.target().starts_with("fluxway_masque::")
     }
     fn log(&self, record: &log::Record<'_>) {
@@ -322,6 +323,7 @@ mod tests {
             let logger = Logger::new();
             logger.install_panic_hook();
             logger.info("startup");
+            log::warn!(target: "fluxway_masque", "H3 transport stopped: fixture");
             log::warn!("probe retry 2/3: os error 10060");
             logger.error(r#"{"token":"sample-secret"}"#);
             assert!(std::panic::catch_unwind(|| panic!("fixture panic")).is_err());
@@ -353,6 +355,7 @@ mod tests {
         assert_eq!(fs::metadata(&backup)?.len(), LOG_LIMIT + 1);
         let contents = fs::read_to_string(&path)?;
         assert!(contents.contains("Z [INFO] startup"));
+        assert!(contents.contains("[WARN] H3 transport stopped: fixture"));
         assert!(contents.contains("[WARN] probe retry 2/3: os error 10060"));
         assert!(
             contents.contains("[ERROR] Panic:")

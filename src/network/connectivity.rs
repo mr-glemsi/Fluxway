@@ -1,6 +1,6 @@
-use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
 use std::time::{Duration, Instant};
 
 use crate::core::logger::Logger;
@@ -24,7 +24,7 @@ pub fn is_network_ready() -> bool {
 
 /// Smart Boot: waits silently with gentle backoff until an active network interface is ready
 /// or `cancel` is signalled. Returns `true` when network became ready, `false` if cancelled.
-pub fn wait_for_network(cancel: &AtomicBool, logger: &Logger) -> bool {
+pub fn wait_for_network(cancelled: impl Fn() -> bool, logger: &Logger) -> bool {
     if is_network_ready() {
         return true;
     }
@@ -33,13 +33,13 @@ pub fn wait_for_network(cancel: &AtomicBool, logger: &Logger) -> bool {
     let backoffs = [1u64, 2, 3, 5];
     let mut step = 0usize;
 
-    while !cancel.load(Ordering::Acquire) {
+    while !cancelled() {
         let secs = backoffs[step.min(backoffs.len() - 1)];
         step = step.saturating_add(1);
 
         let ticks = secs * 10;
         for _ in 0..ticks {
-            if cancel.load(Ordering::Acquire) {
+            if cancelled() {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -54,24 +54,32 @@ pub fn wait_for_network(cancel: &AtomicBool, logger: &Logger) -> bool {
 }
 
 /// Performs a real RFC 1928 SOCKS5 greeting + CONNECT to `www.youtube.com:443`
-/// through `127.0.0.1:<socks_port>`, returning elapsed RTT in milliseconds.
-pub fn probe_socks5_health(socks_port: u16, timeout: Duration) -> Result<u32, String> {
+/// through `127.0.0.1:<socks_port>`, returning elapsed CONNECT time in milliseconds.
+/// Dropping this future closes the local socket, including during a pending read.
+pub async fn probe_socks5_health(socks_port: u16, timeout: Duration) -> Result<u32, String> {
+    tokio::time::timeout(timeout, probe(socks_port))
+        .await
+        .map_err(|_| format!("SOCKS5 CONNECT timed out after {}s", timeout.as_secs()))?
+}
+
+async fn probe(socks_port: u16) -> Result<u32, String> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
     let start = Instant::now();
 
-    let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("SOCKS5 connect: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("SOCKS5 connect: {e}"))?;
     let _ = stream.set_nodelay(true);
 
     // Greeting: VER=5, NMETHODS=1, METHOD=NO_AUTH(0)
     stream
         .write_all(&[0x05, 0x01, 0x00])
+        .await
         .map_err(|e| format!("SOCKS5 greeting write: {e}"))?;
     let mut greeting_resp = [0u8; 2];
     stream
         .read_exact(&mut greeting_resp)
+        .await
         .map_err(|e| format!("SOCKS5 greeting read: {e}"))?;
     if greeting_resp != [0x05, 0x00] {
         return Err(format!("SOCKS5 rejected greeting: {greeting_resp:?}"));
@@ -85,11 +93,13 @@ pub fn probe_socks5_health(socks_port: u16, timeout: Duration) -> Result<u32, St
     req.extend_from_slice(&443u16.to_be_bytes());
     stream
         .write_all(&req)
+        .await
         .map_err(|e| format!("SOCKS5 CONNECT write: {e}"))?;
 
     let mut head = [0u8; 4];
     stream
         .read_exact(&mut head)
+        .await
         .map_err(|e| format!("SOCKS5 CONNECT read: {e}"))?;
     if head[0] != 0x05 {
         return Err(format!("SOCKS5 bad reply version: {}", head[0]));
@@ -104,14 +114,20 @@ pub fn probe_socks5_health(socks_port: u16, timeout: Duration) -> Result<u32, St
         0x04 => 16 + 2,
         0x03 => {
             let mut len_buf = [0u8; 1];
-            let _ = stream.read_exact(&mut len_buf);
+            stream
+                .read_exact(&mut len_buf)
+                .await
+                .map_err(|e| format!("SOCKS5 reply: {e}"))?;
             len_buf[0] as usize + 2
         }
-        _ => 0,
+        _ => return Err("Invalid SOCKS5 address type".into()),
     };
     if skip_len > 0 {
         let mut sink = vec![0u8; skip_len];
-        let _ = stream.read_exact(&mut sink);
+        stream
+            .read_exact(&mut sink)
+            .await
+            .map_err(|e| format!("SOCKS5 reply: {e}"))?;
     }
 
     let rtt_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;

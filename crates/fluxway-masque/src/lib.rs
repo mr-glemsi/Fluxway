@@ -132,6 +132,32 @@ impl Drop for EngineHandle {
     }
 }
 
+struct CatchUnwind<F>(F);
+impl<F: std::future::Future> std::future::Future for CatchUnwind<F> {
+    type Output = std::thread::Result<F::Output>;
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Ok(std::task::Poll::Ready(val)) => std::task::Poll::Ready(Ok(val)),
+            Err(payload) => std::task::Poll::Ready(Err(payload)),
+        }
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 pub fn start(config: Config) -> Result<EngineHandle> {
     let (ready, rx) = std::sync::mpsc::channel();
     let (stop, mut done) = oneshot::channel();
@@ -140,70 +166,98 @@ pub fn start(config: Config) -> Result<EngineHandle> {
     let worker = thread::Builder::new()
         .name("masque".into())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(async move {
-                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port)).await?;
-                let mut initialized = false;
-                let mut delay = 1;
-                loop {
-                    let (tx, out) = mpsc::channel(4096);
-                    let (input, rx) = mpsc::channel(4096);
-                    let mut jobs = JoinSet::new();
-                    let connected = tokio::select! {
-                        _ = &mut done => return Ok(()),
-                        result = wire::connect(&config, &mut jobs, input, out, &shared) => result,
-                    };
-                    match connected {
-                        Ok((proto, endpoint)) => {
-                            log::info!("MASQUE {proto:?} active, local proxy {}", listener.local_addr()?);
-                            shared.active.store(
-                                if proto == Protocol::H3 { 3 } else { 2 },
-                                Ordering::Release,
-                            );
-                            if !initialized {
-                                ready
-                                    .send(listener.local_addr()?)
-                                    .map_err(|_| anyhow::anyhow!("cancelled"))?;
-                                initialized = true;
-                            }
-                            delay = 1;
-                            let stopping = tokio::select! {
-                                _ = &mut done => true,
-                                result = proxy::run(&listener, &config, &shared, tx, rx) => {
-                                    log::error!("{proto:?} proxy stopped: {result:?}");
-                                    false
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || -> Result<()> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(async move {
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port)).await?;
+                    let mut initialized = false;
+                    let mut delay = 1;
+                    loop {
+                        let (tx, out) = mpsc::channel(4096);
+                        let (input, rx) = mpsc::channel(4096);
+                        let mut jobs = JoinSet::new();
+                        let connected = tokio::select! {
+                            _ = &mut done => return Ok(()),
+                            result = wire::connect(&config, &mut jobs, input, out, &shared) => result,
+                        };
+                        match connected {
+                            Ok((proto, endpoint)) => {
+                                log::info!("MASQUE {proto:?} active, local proxy {}", listener.local_addr()?);
+                                shared.active.store(
+                                    if proto == Protocol::H3 { 3 } else { 2 },
+                                    Ordering::Release,
+                                );
+                                if !initialized {
+                                    ready
+                                        .send(listener.local_addr()?)
+                                        .map_err(|_| anyhow::anyhow!("cancelled"))?;
+                                    initialized = true;
                                 }
-                                result = jobs.join_next() => {
-                                    log::warn!("{proto:?} transport stopped: {result:?}");
-                                    false
+                                delay = 1;
+                                let stopping = tokio::select! {
+                                    _ = &mut done => true,
+                                    result = CatchUnwind(proxy::run(&listener, &config, &shared, tx, rx)) => {
+                                        match result {
+                                            Ok(Ok(())) => log::error!("{proto:?} proxy exited unexpectedly"),
+                                            Ok(Err(e)) => log::error!("{proto:?} proxy stopped with error: {e:#}"),
+                                            Err(payload) => log::error!(
+                                                "{proto:?} proxy panicked (listener preserved): {}",
+                                                panic_payload_message(&*payload)
+                                            ),
+                                        }
+                                        false
+                                    }
+                                    result = jobs.join_next() => {
+                                        match result {
+                                            Some(Ok(Ok(()))) => log::warn!("{proto:?} transport task ended"),
+                                            Some(Ok(Err(e))) => log::error!("{proto:?} transport failed: {e:#}"),
+                                            Some(Err(join_err)) => log::error!("{proto:?} transport task panicked/cancelled: {join_err}"),
+                                            None => log::warn!("{proto:?} transport set empty"),
+                                        }
+                                        false
+                                    }
+                                };
+                                shared.active.store(0, Ordering::Release);
+                                if let Ok(mut guard) = shared.quic.lock() {
+                                    guard.take();
                                 }
-                            };
-                            shared.active.store(0, Ordering::Release);
-                            shared.quic.lock().unwrap().take();
-                            // Flush CONNECTION_CLOSE before dropping the UDP socket on reconnect.
-                            if let Some(ep) = endpoint {
-                                ep.close(0u32.into(), b"disconnect");
-                                let _ = timeout(Duration::from_millis(300), ep.wait_idle()).await;
+                                // Flush CONNECTION_CLOSE before dropping the UDP socket on reconnect.
+                                if let Some(ep) = endpoint {
+                                    ep.close(0u32.into(), b"disconnect");
+                                    let _ = timeout(Duration::from_millis(300), ep.wait_idle()).await;
+                                }
+                                if stopping {
+                                    jobs.shutdown().await;
+                                    return Ok(());
+                                }
                             }
-                            if stopping {
-                                jobs.shutdown().await;
-                                return Ok(());
-                            }
+                            Err(e) if !initialized => return Err(e),
+                            Err(e) => log::warn!("MASQUE reconnect failed: {e:#}"),
                         }
-                        Err(e) if !initialized => return Err(e),
-                        Err(e) => log::warn!("MASQUE reconnect failed: {e:#}"),
+                        jobs.shutdown().await;
+                        log::info!("MASQUE reconnect in {delay}s");
+                        tokio::select! {
+                            _ = &mut done => return Ok(()),
+                            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                        }
+                        delay = (delay * 2).min(20);
                     }
-                    jobs.shutdown().await;
-                    log::info!("MASQUE reconnect in {delay}s");
-                    tokio::select! {
-                        _ = &mut done => return Ok(()),
-                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                    }
-                    delay = (delay * 2).min(20);
+                })
+            }));
+            match outcome {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => {
+                    log::error!("MASQUE engine worker terminated with error: {e:#}");
+                    Err(e)
                 }
-            })
+                Err(payload) => {
+                    let msg = panic_payload_message(&*payload);
+                    log::error!("MASQUE engine worker panicked: {msg}");
+                    Err(anyhow::anyhow!("MASQUE engine panicked: {msg}"))
+                }
+            }
         })?;
     match rx.recv() {
         Ok(addr) => Ok(EngineHandle {

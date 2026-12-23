@@ -26,6 +26,7 @@ struct Link {
     srtt: Option<u32>,
     min: Option<u32>,
     limited: u64,
+    cwnd_limited: bool,
     seed: u32,
     state: CongestionState,
 }
@@ -58,7 +59,7 @@ impl Transport for Link {
         u64::MAX
     }
     fn is_cwnd_limited(&self) -> bool {
-        self.flight + 1 >= self.cwnd
+        self.cwnd_limited
     }
     fn random_below(&mut self, n: u32) -> u32 {
         self.seed ^= self.seed << 13;
@@ -194,13 +195,13 @@ impl Adapter {
             is_app_limited: snapshot.is_none_or(|s| s.limited),
             ..Default::default()
         };
-        self.model.update(t, &sample);
         // Recovery ends only when data sent after the loss has been acknowledged.
         if self.recovery_until.is_some_and(|end| sent > end) {
             self.model.set_state(t, CongestionState::Open);
             t.state = CongestionState::Open;
             self.recovery_until = None;
         }
+        self.model.update(t, &sample);
     }
 }
 impl Controller for Adapter {
@@ -223,6 +224,9 @@ impl Controller for Adapter {
         t.flight = t.flight.saturating_add(1);
         self.serial = self.serial.wrapping_add(1);
         self.tracked_bytes = self.tracked_bytes.saturating_add(bytes);
+        if self.tracked_bytes >= u64::from(t.cwnd.max(4)) * u64::from(t.mtu) || t.flight >= t.cwnd {
+            t.cwnd_limited = true;
+        }
         self.sent.insert(
             (now, self.serial),
             Snapshot {
@@ -275,7 +279,9 @@ impl Controller for Adapter {
         }
         // Quinn reports the queue state at ACK time. Mark future sends once
         // per batch, never the packets that produced this sample.
-        if limited && bytes < self.window() {
+        let win = self.window();
+        self.link.cwnd_limited = !limited || bytes >= win;
+        if limited && bytes < win {
             self.link.limited = self.link.delivered + u64::from(self.link.flight.max(1))
         }
     }
@@ -419,6 +425,35 @@ mod tests {
         a.ack(now, start, 1350, 25_000, 25_000);
         a.on_end_acks(now, a.window(), true, Some(1));
         assert!(!a.link.is_app_limited());
+    }
+
+    #[test]
+    fn single_startup_loss_does_not_cap_a_busy_path() {
+        let start = Instant::now();
+        let mut a = Adapter::new(start, 1350);
+        a.on_sent(start, 90, 0);
+        a.on_congestion_event(start + Duration::from_millis(25), start, false, 90);
+        a.on_end_acks(start + Duration::from_millis(25), 0, true, None);
+        let mut time = start + Duration::from_millis(100);
+        let mut pn = 0;
+        for _ in 0..20 {
+            let count = a.link.cwnd.min(256);
+            for _ in 0..count {
+                pn += 1;
+                a.on_sent(time, 1350, pn);
+            }
+            let sent = time;
+            time += Duration::from_millis(25);
+            for _ in 0..count {
+                a.ack(time, sent, 1350, 25_000, 25_000);
+            }
+            a.on_end_acks(time, 0, false, Some(pn));
+        }
+        assert_eq!(a.losses, 1);
+        assert_eq!(a.link.state, CongestionState::Open);
+        assert!(!a.link.is_app_limited());
+        // 22 Mbit/s at 25 ms has a bandwidth-delay product of 68,750 bytes.
+        assert!(a.window() > 68_750, "cwnd {}", a.window());
     }
 
     #[test]
