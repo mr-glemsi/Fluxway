@@ -303,6 +303,14 @@ async fn relay_http(mut client: TcpStream, port: u16, log: TrafficLog) {
         return;
     };
     let target = format!("{}:{}", request.host, request.port);
+    if port == 0 {
+        log::warn!("HTTP proxy upstream unavailable on port 0");
+        log.record(target, TrafficStatus::Error);
+        let _ = client
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
     let connect = async {
         let mut upstream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
         upstream.set_nodelay(true)?;
@@ -552,5 +560,97 @@ mod tests {
             Ok::<_, io::Error>(())
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn extreme_socks_router_port_flip_and_zero_port_chaos() -> io::Result<()> {
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let live_port = backend.local_addr()?.port();
+        let backend_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = backend.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 128];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        if n > 0 && buf.starts_with(b"CONNECT ") {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await;
+                            let mut echo = [0u8; 16];
+                            if let Ok(m) = s.read(&mut echo).await {
+                                let _ = s.write_all(&echo[..m]).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listen_addr = listener.local_addr()?;
+        let internal_port = Arc::new(AtomicU16::new(0));
+        let log = TrafficLog::new();
+        log.set_enabled(true);
+
+        let port_bg = Arc::clone(&internal_port);
+        let log_bg = log.clone();
+        let server = tokio::spawn(async move {
+            let mut set = tokio::task::JoinSet::new();
+            while let Ok((client, _)) = listener.accept().await {
+                let p = Arc::clone(&port_bg);
+                let l = log_bg.clone();
+                set.spawn(async move { handle_client(client, p, l).await });
+            }
+        });
+
+        // 1. Blast 40 mixed HTTP CONNECT + SOCKS5 clients while flipping port between 0 and live.
+        let mut clients = tokio::task::JoinSet::new();
+        for i in 0..40usize {
+            let p = Arc::clone(&internal_port);
+            clients.spawn(async move {
+                p.store(if i % 2 == 0 { 0 } else { live_port }, Ordering::Release);
+                let Ok(mut s) = TcpStream::connect(listen_addr).await else {
+                    return;
+                };
+                if i % 3 == 0 {
+                    // SOCKS5 client
+                    let _ = s.write_all(&[5, 1, 0]).await;
+                    let mut g = [0u8; 2];
+                    if timeout(Duration::from_millis(500), s.read_exact(&mut g))
+                        .await
+                        .is_ok()
+                    {
+                        let _ = s.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80]).await;
+                        let mut rep = [0u8; 10];
+                        let _ = timeout(Duration::from_millis(500), s.read_exact(&mut rep)).await;
+                    }
+                } else {
+                    // HTTP CONNECT client
+                    let _ = s
+                        .write_all(b"CONNECT echo.test:443 HTTP/1.1\r\nHost: echo.test:443\r\n\r\n")
+                        .await;
+                    let mut resp = [0u8; 64];
+                    let _ = timeout(Duration::from_millis(500), s.read(&mut resp)).await;
+                }
+            });
+        }
+        while clients.join_next().await.is_some() {}
+
+        // 2. Stabilize on live_port and verify clean HTTP CONNECT echo still works.
+        internal_port.store(live_port, Ordering::Release);
+        let mut ok_client = TcpStream::connect(listen_addr).await?;
+        ok_client
+            .write_all(b"CONNECT echo.test:443 HTTP/1.1\r\nHost: echo.test:443\r\n\r\n")
+            .await?;
+        let mut hdr = [0u8; 39];
+        timeout(Duration::from_secs(2), ok_client.read_exact(&mut hdr)).await??;
+        assert!(hdr.starts_with(b"HTTP/1.1 200"));
+        ok_client.write_all(b"chaos-ok").await?;
+        let mut out = [0u8; 8];
+        timeout(Duration::from_secs(2), ok_client.read_exact(&mut out)).await??;
+        assert_eq!(&out, b"chaos-ok");
+
+        server.abort();
+        backend_task.abort();
+        Ok(())
     }
 }

@@ -9,7 +9,7 @@ const LATENCY_URL: &str = "https://www.youtube.com/generate_204";
 // browser-facing SOCKS port, including setup, slow start and stalls.
 const DOWNLOAD_BYTES: u64 = 50_000_000;
 const SPEED_URL_BASE: &str = "https://speed.cloudflare.com/__down";
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Fluxway/0.3.3";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Fluxway/0.3.4";
 const READ_BUF_SIZE: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

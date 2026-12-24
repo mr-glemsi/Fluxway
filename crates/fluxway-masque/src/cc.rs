@@ -525,4 +525,61 @@ mod tests {
         assert!(a.window() >= 6000);
         assert!(a.metrics().pacing_rate.unwrap() >= 480_000);
     }
+
+    #[test]
+    fn extreme_bbrv3_loss_reorder_mtu_and_idle_chaos() {
+        let start = Instant::now();
+        let mut a = Adapter::new(start, 1350);
+        let mut t = start;
+        let mut pn = 0u64;
+
+        // 1. Heavy 50% packet loss bursts + MTU drops + out-of-order ACKs.
+        for round in 0..40u64 {
+            let mtu = match round % 4 {
+                0 => 1350,
+                1 => 1200,
+                2 => 900,
+                _ => 1450,
+            };
+            a.on_mtu_update(mtu);
+            let mut batch = Vec::new();
+            for _ in 0..32 {
+                pn += 1;
+                a.on_sent(t, u64::from(mtu), pn);
+                batch.push((t, u64::from(mtu)));
+            }
+            // Zero-byte send must be safely ignored.
+            a.on_sent(t, 0, pn + 1);
+            t += Duration::from_millis(30);
+            // Lose half the packets and ACK the other half in reverse (reordered) order.
+            for (idx, &(sent, bytes)) in batch.iter().enumerate().rev() {
+                if idx % 2 == 0 {
+                    a.on_congestion_event(t, sent, idx % 6 == 0, bytes);
+                } else {
+                    a.ack(t, sent, bytes, 30_000, 20_000);
+                }
+            }
+            a.on_end_acks(t, 0, round % 3 == 0, Some(pn));
+            assert!(a.window() >= 4 * u64::from(a.link.mtu));
+        }
+
+        // 2. Multi-hour idle gap followed by clean recovery burst.
+        t += Duration::from_secs(7200);
+        a.on_mtu_update(1350);
+        for _ in 0..25 {
+            let count = a.link.cwnd.min(128);
+            let sent = t;
+            for _ in 0..count {
+                pn += 1;
+                a.on_sent(sent, 1350, pn);
+            }
+            t += Duration::from_millis(25);
+            for _ in 0..count {
+                a.ack(t, sent, 1350, 25_000, 20_000);
+            }
+            a.on_end_acks(t, 0, false, Some(pn));
+        }
+        assert_eq!(a.link.state, CongestionState::Open);
+        assert!(a.window() > 50_000, "BBRv3 failed to recover cwnd after chaos: {}", a.window());
+    }
 }

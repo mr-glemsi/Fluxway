@@ -20,12 +20,13 @@ pub struct MasqueStartOptions<'a> {
     pub logger: &'a Logger,
     pub auto: bool,
     pub congestion: Congestion,
-    pub alternate_h3_endpoint: bool,
+    pub avoid_h3_ip: Option<IpAddr>,
 }
 #[derive(Default)]
 pub struct MasqueManager {
     forwarder: Option<MultiplexForwarder>,
     engines: Vec<EngineHandle>,
+    last_h3_ip: Option<IpAddr>,
 }
 impl MasqueManager {
     pub fn new() -> Self {
@@ -36,6 +37,9 @@ impl MasqueManager {
             f.stop()
         }
         self.engines.clear()
+    }
+    pub fn last_h3_ip(&self) -> Option<IpAddr> {
+        self.last_h3_ip
     }
     pub fn protocol(&self) -> Option<ActiveProtocol> {
         self.engines.first()?.protocol().map(|p| match p {
@@ -72,15 +76,19 @@ impl MasqueManager {
             let current = Config::from_json(&json, 0)
                 .map_err(|e| e.to_string())?
                 .h3_ip;
-            let selected = match current {
-                IpAddr::V4(ip) if OFFICIAL_MASQUE_ENDPOINTS.contains(&ip) => {
-                    if o.alternate_h3_endpoint {
-                        let alt = alternate_official_h3_endpoint(ip);
-                        o.logger.info(&format!(
-                            "H3 endpoint rotated for fresh worker: {ip} -> {alt}"
-                        ));
-                        Some(IpAddr::V4(alt))
-                    } else {
+            let selected = if let Some(IpAddr::V4(bad)) = o.avoid_h3_ip {
+                if OFFICIAL_MASQUE_ENDPOINTS.contains(&bad) {
+                    let alt = alternate_official_h3_endpoint(bad);
+                    o.logger.info(&format!(
+                        "H3 endpoint rotated away from {bad} -> {alt}"
+                    ));
+                    Some(IpAddr::V4(alt))
+                } else {
+                    None
+                }
+            } else {
+                match current {
+                    IpAddr::V4(ip) if OFFICIAL_MASQUE_ENDPOINTS.contains(&ip) => {
                         select_fastest_official_endpoint(ip).map(|(best, rtt, old)| {
                             o.logger.info(&format!(
                                 "H3 endpoint auto-tuned: {ip} ({old}ms) -> {best} ({rtt}ms)"
@@ -88,8 +96,8 @@ impl MasqueManager {
                             IpAddr::V4(best)
                         })
                     }
+                    _ => None,
                 }
-                _ => None,
             };
             (None, selected, None)
         } else {
@@ -128,6 +136,7 @@ impl MasqueManager {
                 }
             }
             apply_endpoint_overrides(&mut c, custom_ip, auto_h3_ip);
+            self.last_h3_ip = Some(c.h3_ip);
             let handle = fluxway_masque::start(c).map_err(|e| format!("{e:#}"))?;
             force = handle.protocol();
             engines.push(handle);
@@ -367,6 +376,9 @@ mod tests {
         apply_endpoint_overrides(&mut cfg, Some(custom), Some(h3_fast));
         assert_eq!(cfg.h3_ip, custom);
         assert_eq!(cfg.h2_ip, Some(custom));
+        // Rotation must always flip away from the IP that actually failed.
+        assert_eq!(alternate_official_h3_endpoint(OFFICIAL_H3_PRIMARY), OFFICIAL_H3_SECONDARY);
+        assert_eq!(alternate_official_h3_endpoint(OFFICIAL_H3_SECONDARY), OFFICIAL_H3_PRIMARY);
         Ok(())
     }
 }

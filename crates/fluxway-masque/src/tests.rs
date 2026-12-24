@@ -839,3 +839,203 @@ async fn concurrent_connect_stays_fast_under_bulk_load_and_dropped_syn() -> Resu
     runner.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn extreme_connection_storm_and_malformed_protocol_fuzzing() -> Result<()> {
+    let (json, tls) = fixture(Protocol::H3)?;
+    let mut cfg_srv = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
+    ));
+    let mut tp = quinn::TransportConfig::default();
+    tp.datagram_receive_buffer_size(Some(1 << 20));
+    cfg_srv.transport_config(Arc::new(tp));
+    let endpoint = quinn::Endpoint::server(cfg_srv, "127.0.0.1:0".parse()?)?;
+    let remote_port = endpoint.local_addr()?.port();
+    let srv = tokio::spawn(server3(endpoint));
+
+    let mut cfg = Config::from_json(&json, 0)?;
+    cfg.remote_port = remote_port;
+    cfg.force = Some(Protocol::H3);
+    cfg.congestion = Some(Congestion::Bbrv3);
+    let engine = tokio::task::spawn_blocking(move || start(cfg)).await??;
+    let addr = engine.local_addr();
+
+    // 1. Blast 180 concurrent adversarial / malformed / RST / valid clients (> 128 accept cap).
+    let oversized_hdr = format!(
+        "CONNECT echo.test:443 HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+        "A".repeat(40_000)
+    );
+    let adversarial_payloads: Vec<Vec<u8>> = vec![
+        oversized_hdr.into_bytes(),
+        b"CONNECT echo.test HTTP/1.1\r\n\r\n".to_vec(),
+        b"CONNECT user@echo.test:443 HTTP/1.1\r\n\r\n".to_vec(),
+        b"POST http://echo.test/ HTTP/1.1\r\nContent-Length: 99\r\n\r\n".to_vec(),
+        b"GET http://echo.test/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+        b"GET http://echo.test/".to_vec(),
+        vec![0x05, 0x01, 0x02],
+        vec![0x05, 0x01, 0x00, 0x05, 0x02, 0x00, 0x01, 1, 1, 1, 1, 0, 80],
+        vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x99, 1, 2, 3, 4],
+        vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x03, 0x04, 0xFF, 0xFE, 0xFD, 0xFC, 0, 80],
+        vec![0xFF, 0x00, 0x13, 0x37],
+        vec![],
+    ];
+
+    let mut tasks = JoinSet::new();
+    for i in 0..180usize {
+        let payload = adversarial_payloads[i % adversarial_payloads.len()].clone();
+        tasks.spawn(async move {
+            let Ok(Ok(mut s)) = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await
+            else {
+                return;
+            };
+            if i % 3 == 0 {
+                let _ = socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO));
+            }
+            if !payload.is_empty() {
+                let _ = s.write_all(&payload).await;
+            }
+            if i % 4 == 0 {
+                let mut sink = [0u8; 64];
+                let _ = timeout(Duration::from_millis(40), s.read(&mut sink)).await;
+            }
+        });
+    }
+    while tasks.join_next().await.is_some() {}
+
+    // 2. Engine must still be on H3 and immediately serve a clean end-to-end echo.
+    assert_eq!(engine.protocol(), Some(Protocol::H3));
+    let mut probe = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await??;
+    probe
+        .write_all(b"CONNECT echo.test:443 HTTP/1.1\r\nHost: echo.test:443\r\n\r\n")
+        .await?;
+    let mut hdr = [0u8; 39];
+    timeout(Duration::from_secs(3), probe.read_exact(&mut hdr)).await??;
+    assert!(hdr.starts_with(b"HTTP/1.1 200"));
+    probe.write_all(b"post-storm-ok").await?;
+    let mut reply = [0u8; 13];
+    timeout(Duration::from_secs(3), probe.read_exact(&mut reply)).await??;
+    assert_eq!(&reply, b"post-storm-ok");
+
+    engine.shutdown()?;
+    srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn extreme_rx_ooo_corrupt_packets_and_zero_window_chaos() -> Result<()> {
+    use smoltcp::wire::*;
+    let (json, _) = fixture(Protocol::H3)?;
+    let cfg = Config::from_json(&json, 0)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let stats = Arc::new(Stats::default());
+    let (tx, mut out) = mpsc::channel(4096);
+    let (input, rx) = mpsc::channel(4096);
+    let runner = tokio::spawn(async move { proxy::run(&listener, &cfg, &stats, tx, rx).await });
+
+    // Open a stalled bulk client (never reads after 200 OK).
+    let mut client = TcpStream::connect(addr).await?;
+    client
+        .write_all(b"CONNECT echo.test:443 HTTP/1.1\r\nHost: echo.test:443\r\n\r\n")
+        .await?;
+    let (client_port, peer_seq_start, client_seq) = loop {
+        let packet = timeout(Duration::from_secs(2), out.recv()).await?.unwrap();
+        let ip = Ipv4Packet::new_checked(&packet[2..]).unwrap();
+        if ip.next_header() == IpProtocol::Udp {
+            if let Some(p) = respond(&packet[2..], true, false) {
+                input.send(p.into()).await?;
+            }
+            continue;
+        }
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        if tcp.syn() && !tcp.ack() {
+            if let Some(p) = respond(&packet[2..], true, false) {
+                let sp = tcp.src_port();
+                let cseq = tcp.seq_number() + 1;
+                input.send(p.into()).await?;
+                break (sp, TcpSeqNumber(101), cseq);
+            }
+        }
+    };
+    let mut hdr = [0u8; 39];
+    timeout(Duration::from_secs(2), client.read_exact(&mut hdr)).await??;
+    assert!(hdr.starts_with(b"HTTP/1.1 200"));
+
+    // 1. Inject truncated, garbage, and bad-version IP packets into link.input.
+    for junk in [
+        vec![],
+        vec![0x45],
+        vec![0x45; 19],
+        vec![0x60; 39],
+        vec![0xFF; 64],
+        vec![0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 6, 0, 0, 1, 1, 1, 1, 172, 16, 0, 2],
+    ] {
+        input.send(junk.into()).await?;
+    }
+
+    // 2. Flood out-of-order + gap-filling + overlapping TCP segments up to and past 4 MiB RX cap.
+    let cap = smoltcp::phy::ChecksumCapabilities::default();
+    let payload = [0x5Au8; 1200];
+    let make_seg = |seq: TcpSeqNumber, data: &[u8]| -> Vec<u8> {
+        let mut hdr_ip = Ipv4Repr {
+            src_addr: Ipv4Addr::new(192, 0, 2, 1),
+            dst_addr: Ipv4Addr::new(172, 16, 0, 2),
+            next_header: IpProtocol::Tcp,
+            payload_len: 20 + data.len(),
+            hop_limit: 64,
+        };
+        let seg = TcpRepr {
+            src_port: 443,
+            dst_port: client_port,
+            control: TcpControl::None,
+            seq_number: seq,
+            ack_number: Some(client_seq),
+            window_len: 65535,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: data,
+        };
+        hdr_ip.payload_len = seg.buffer_len();
+        let mut raw = vec![0u8; 20 + hdr_ip.payload_len];
+        hdr_ip.emit(&mut Ipv4Packet::new_unchecked(&mut raw[..]), &cap);
+        seg.emit(
+            &mut TcpPacket::new_unchecked(&mut raw[20..]),
+            &hdr_ip.src_addr.into(),
+            &hdr_ip.dst_addr.into(),
+            &cap,
+        );
+        raw
+    };
+
+    // Send 3800 segments with deliberate out-of-order pairs & gap fills near the 4 MiB boundary.
+    let mut seq = peer_seq_start;
+    for chunk in 0..1900usize {
+        while out.try_recv().is_ok() {}
+        let s1 = seq;
+        let s2 = seq + payload.len();
+        if chunk % 5 == 0 {
+            input.send(make_seg(s2, &payload).into()).await?;
+            input.send(make_seg(s1, &payload).into()).await?;
+            input.send(make_seg(s1, &payload[..600]).into()).await?;
+        } else {
+            input.send(make_seg(s1, &payload).into()).await?;
+            input.send(make_seg(s2, &payload).into()).await?;
+        }
+        seq += payload.len() * 2;
+    }
+
+    // Verify proxy::run did NOT panic and client can still drain buffered data cleanly.
+    let mut sink = vec![0u8; 64 * 1024];
+    let n = timeout(Duration::from_secs(2), client.read(&mut sink)).await??;
+    assert!(n > 0);
+    assert!(
+        !runner.is_finished(),
+        "proxy::run panicked under out-of-order / corrupt packet chaos"
+    );
+
+    runner.abort();
+    Ok(())
+}

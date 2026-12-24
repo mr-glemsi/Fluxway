@@ -24,7 +24,7 @@ use crate::win32::proxy::{apply_system_pac, cleanup_pac_if_owned, is_manual_prox
 use crate::win32::util::unix_now_secs;
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
-const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(7);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const PROXY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -594,6 +594,8 @@ impl Controller {
         } else {
             if let Some(mut router) = g.socks_router.take() {
                 router.stop();
+                // Allow Tokio's aborted listener task to release preferred_socks_port.
+                thread::sleep(Duration::from_millis(20));
             }
             let direct_port = allocate_port(settings.preferred_socks_port)?;
             (direct_port, direct_port)
@@ -613,6 +615,7 @@ impl Controller {
         let mut requested = protocol;
         let mut attempts = 0;
         let mut h3_resets: u8 = 0;
+        let mut avoid_h3_ip = None;
         let (actual, rtt) = loop {
             if self.is_connect_cancelled(generation) {
                 return Err("Connection cancelled".into());
@@ -629,10 +632,13 @@ impl Controller {
                 ipv6_enabled: settings.ipv6_enabled,
                 custom_endpoint: &settings.custom_endpoint,
                 logger: &self.logger,
-                alternate_h3_endpoint: h3_resets % 2 == 1,
+                avoid_h3_ip,
             }) {
                 Ok(active) => active,
                 Err(error) => {
+                    if requested == ActiveProtocol::Http3 {
+                        avoid_h3_ip = candidate.last_h3_ip();
+                    }
                     candidate.stop();
                     if self.is_connect_cancelled(generation) {
                         return Err("Connection cancelled".into());
@@ -682,6 +688,7 @@ impl Controller {
                     // likely landed on a SYN-throttled WARP worker; rotate once to
                     // the alternate official H3 endpoint for a clean fast worker.
                     if active == ActiveProtocol::Http3 && ms > 1_500 && h3_resets == 0 {
+                        avoid_h3_ip = candidate.last_h3_ip();
                         candidate.stop();
                         h3_resets += 1;
                         attempts = 0;
@@ -697,12 +704,13 @@ impl Controller {
                     break (active, display_ms);
                 }
                 Some(PathDecision::Fallback(error)) => {
+                    avoid_h3_ip = candidate.last_h3_ip();
                     candidate.stop();
-                    if requested == ActiveProtocol::Http3 && h3_resets == 0 {
+                    if requested == ActiveProtocol::Http3 && h3_resets < 2 {
                         h3_resets += 1;
                         attempts = 0;
                         self.logger.warn(&format!(
-                            "H3 path verification failed ({error}); resetting and rotating H3 endpoint..."
+                            "H3 path verification failed ({error}); resetting and rotating H3 endpoint (attempt {h3_resets}/2)..."
                         ));
                         continue;
                     }
@@ -1100,13 +1108,12 @@ impl Controller {
                     }
 
                     if needs_restart && !ctrl.is_connect_cancelled(reconfig_gen) {
+                        let _ = (proto, fallback);
                         let target_proto = match clean.protocol_mode {
-                            ProtocolMode::Auto => proto,
-                            ProtocolMode::Http3 => ActiveProtocol::Http3,
+                            ProtocolMode::Auto | ProtocolMode::Http3 => ActiveProtocol::Http3,
                             ProtocolMode::Http2 => ActiveProtocol::Http2,
                         };
-                        let target_fallback = clean.protocol_mode == ProtocolMode::Auto && fallback;
-                        ctrl.run_pipeline(reconfig_gen, target_proto, target_fallback, &clean);
+                        ctrl.run_pipeline(reconfig_gen, target_proto, false, &clean);
                     } else {
                         ctrl.notify_listener();
                     }
@@ -1280,10 +1287,19 @@ impl Controller {
                             && _g.settings.protocol_mode != ProtocolMode::Http2;
                     }
                     let should_check = _g.should_stay_connected && _g.status.is_connected();
+                    let should_auto_recover =
+                        _g.should_stay_connected && matches!(_g.status, TunnelStatus::Error(_));
                     let generation = _g.connect_generation;
                     let protocol = _g.active_protocol;
                     let fallback_port = _g.socks_port;
                     drop(_g);
+
+                    if should_auto_recover {
+                        if is_network_ready() {
+                            ctrl.refresh_tunnel(generation, "watchdog_error_recovery");
+                        }
+                        continue;
+                    }
 
                     if !should_check {
                         continue;
@@ -1372,27 +1388,26 @@ impl Controller {
     }
 
     fn recover_h3_session(&self, generation: u64, reason: &str) {
-        let Ok(mut g) = self.inner.lock() else { return };
-        if g.connect_generation != generation
-            || !g.should_stay_connected
-            || !g.status.is_connected()
-            || g.masque.protocol() == Some(ActiveProtocol::Http2)
-        {
-            return;
+        let (next_gen, settings) = {
+            let Ok(mut g) = self.inner.lock() else { return };
+            if g.connect_generation != generation
+                || !g.should_stay_connected
+                || !g.status.is_connected()
+                || g.masque.protocol() == Some(ActiveProtocol::Http2)
+            {
+                return;
+            }
+            let settings = g.settings.clone();
+            self.logger.warn(&format!(
+                "Watchdog H3 drop ({reason}); resetting and reconnecting H3..."
+            ));
+            g.status = TunnelStatus::Reconnecting { attempt: 1 };
+            (g.next_session(), settings)
+        };
+        self.notify_listener();
+        if wait_for_network(|| self.is_connect_cancelled(next_gen), &self.logger) {
+            self.run_pipeline(next_gen, ActiveProtocol::Http3, false, &settings);
         }
-        let settings = g.settings.clone();
-        self.logger.warn(&format!(
-            "Watchdog H3 drop ({reason}); resetting and reconnecting H3..."
-        ));
-        g.status = TunnelStatus::Reconnecting { attempt: 1 };
-        let generation = g.next_session();
-        // Always reset and reconnect H3 first; only fall back to H2 inside
-        // try_start_pipeline if Auto mode exhausts fresh H3 reconnect attempts.
-        let result = self.try_start_pipeline(g, ActiveProtocol::Http3, false, &settings);
-        if result.is_err() {
-            self.stop_pipeline_if_current(generation);
-        }
-        self.finish_pipeline(generation, result);
     }
 
     fn handle_watchdog_failure(&self, generation: u64, err: &str) {
@@ -1468,7 +1483,26 @@ impl Controller {
                     if rc == 0 {
                         if let Some(generation) = ctrl.active_generation() {
                             if ctrl.wait_retry(generation) {
-                                ctrl.refresh_tunnel(generation, "network_change");
+                                // Windows fires NotifyAddrChange on benign local/virtual interface
+                                // churn. Keep an active tunnel if a quick probe still succeeds.
+                                let probe_port = ctrl.internal_socks_port.load(Ordering::Acquire);
+                                let still_healthy = probe_port > 0
+                                    && matches!(
+                                        ctrl.path_probe_with_timeout(
+                                            generation,
+                                            probe_port,
+                                            false,
+                                            Duration::from_secs(2),
+                                        ),
+                                        Some(Ok(_))
+                                    );
+                                if still_healthy {
+                                    ctrl.logger.info(
+                                        "Network change ignored: active tunnel still healthy",
+                                    );
+                                } else {
+                                    ctrl.refresh_tunnel(generation, "network_change");
+                                }
                             }
                         }
                     } else {

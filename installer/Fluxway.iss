@@ -1,5 +1,5 @@
 #define MyAppName "Fluxway"
-#define MyAppVersion "0.3.3"
+#define MyAppVersion "0.3.4"
 #define MyAppPublisher "mr-glemsi"
 #define MyAppURL "https://github.com/mr-glemsi/Fluxway"
 #define MyAppExeName "Fluxway.exe"
